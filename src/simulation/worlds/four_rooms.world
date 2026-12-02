@@ -112,21 +112,142 @@
         </visual>
       </link>
     </model>
+    <!-- The corridor turns north at the east end. The northeast room opens onto this leg. -->
     <model name="outer_east">
       <static>true</static>
-      <pose>6 0 0.6 0 0 0</pose>
+      <pose>6 4.7375 0.6 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.15 10.15 1.2</size>
+              <size>0.15 2.275 1.2</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.15 10.15 1.2</size>
+              <size>0.15 2.275 1.2</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.65 0.68 0.72 1</ambient>
+            <diffuse>0.65 0.68 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="bend_west_wall">
+      <static>true</static>
+      <pose>6 1.6625 0.6 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.15 1.475 1.2</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.15 1.475 1.2</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.65 0.68 0.72 1</ambient>
+            <diffuse>0.65 0.68 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="outer_east_south">
+      <static>true</static>
+      <pose>6 -3 0.6 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.15 4.15 1.2</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.15 4.15 1.2</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.65 0.68 0.72 1</ambient>
+            <diffuse>0.65 0.68 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="bend_south_wall">
+      <static>true</static>
+      <pose>6.9875 -1 0.6 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>1.975 0.15 1.2</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>1.975 0.15 1.2</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.65 0.68 0.72 1</ambient>
+            <diffuse>0.65 0.68 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="bend_east_wall">
+      <static>true</static>
+      <pose>7.9 2.4 0.6 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.15 6.95 1.2</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.15 6.95 1.2</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.65 0.68 0.72 1</ambient>
+            <diffuse>0.65 0.68 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="bend_terminal_wall">
+      <static>true</static>
+      <pose>6.95 5.8 0.6 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>2.05 0.15 1.2</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>2.05 0.15 1.2</size>
             </box>
           </geometry>
           <material>
@@ -186,43 +307,19 @@
     </model>
     <model name="north_corridor_wall_1">
       <static>true</static>
-      <pose>0.0 1 0.6 0 0 0</pose>
+      <pose>1.8 1 0.6 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>4.8 0.15 1.2</size>
+              <size>8.4 0.15 1.2</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>4.8 0.15 1.2</size>
-            </box>
-          </geometry>
-          <material>
-            <ambient>0.65 0.68 0.72 1</ambient>
-            <diffuse>0.65 0.68 0.72 1</diffuse>
-          </material>
-        </visual>
-      </link>
-    </model>
-    <model name="north_corridor_wall_2">
-      <static>true</static>
-      <pose>4.8 1 0.6 0 0 0</pose>
-      <link name="body">
-        <collision name="collision">
-          <geometry>
-            <box>
-              <size>2.4 0.15 1.2</size>
-            </box>
-          </geometry>
-        </collision>
-        <visual name="visual">
-          <geometry>
-            <box>
-              <size>2.4 0.15 1.2</size>
+              <size>8.4 0.15 1.2</size>
             </box>
           </geometry>
           <material>
