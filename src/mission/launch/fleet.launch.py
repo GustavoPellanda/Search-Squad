@@ -5,7 +5,7 @@ source fixed; reactive starts standalone roaming. Navigation and room add live
 mapping and a supervisor that owns command selection. Navigation roams when idle;
 room waits for an assignment. The other robots keep their hold command source.
 The default starts fuzzy Scout following, parallel individual SLAM, one shared
-map and fixed entrance assignments using supervised Nav2 for both explorers.
+map and fixed entrance assignments with brief room visits for both explorers.
 dispatch_entrances:=false retains Scout-only motion. Other legacy profiles retain
 their command selection and assisted mapping.
 """
@@ -180,7 +180,7 @@ def create_robot_actions(
 
 
 def create_entrance_dispatch_actions() -> list:
-    """Enable fixed door approaches and room entry without starting room exploration."""
+    """Start two independent supervised navigators and their brief room visits."""
     actions = []
     for robot in ('explorer_1', 'explorer_2'):
         actions.append(include(
@@ -190,8 +190,11 @@ def create_entrance_dispatch_actions() -> list:
             roam_on_idle='false',
             enable_room_filter='false',
             clear_static_footprint='true',
+            prefer_live_observations='true',
             use_protection_footprint='true',
         ))
+        actions.append(include('explorer', 'reactive.launch.py', robot=robot, managed='true'))
+        actions.append(create_room_explorer(robot, brief_visit=True))
     # The parallel SLAM backend already supplies map and each robot's localization.
     # Use the existing public supervisor action; no additional mapper or TF authority:
     dispatcher = Node(
@@ -234,7 +237,11 @@ def create_managed_navigation_actions(robot: str, mode: str, test_map: str) -> l
         roam_on_idle='true' if mode == 'navigation' else 'false',
         test_map=test_map,
     )
+    return create_mapping_actions() + [navigation, create_room_explorer(robot)]
 
+
+def create_room_explorer(robot: str, brief_visit: bool = False) -> Node:
+    """Use the same room action for the post-entry visit and the legacy room profile."""
     # Room goals use the supervisor; observation positions use this dedicated behavior tree:
     room_parameters = os.path.join(
         get_package_share_directory('explorer'), 'config', 'room_exploration.yaml'
@@ -244,17 +251,19 @@ def create_managed_navigation_actions(robot: str, mode: str, test_map: str) -> l
         'behavior_trees',
         'observe_position.xml',
     )
-    room_explorer = Node(
+    overrides = {'use_sim_time': True, 'observation_behavior_tree': observation_tree}
+    if brief_visit:
+        # The canonical Nav2 profile uses the protected footprint (0.191 m plus
+        # padding). A 0.25 m margin verifies entry yet fits the 0.40 m entry goal.
+        overrides.update(brief_visit=True, clearance=0.25, passage_clearance=0.25,
+                         observation_seconds=18.0, exploration_timeout=30.0)
+    return Node(
         package='explorer',
         executable='room_explorer',
         namespace=robot,
-        parameters=[room_parameters, {
-            'use_sim_time': True,
-            'observation_behavior_tree': observation_tree,
-        }],
+        parameters=[room_parameters, overrides],
         output='screen',
     )
-    return create_mapping_actions() + [navigation, room_explorer]
 
 
 def create_logging_actions(log_file: str, terminal_enabled: bool) -> list:
@@ -365,7 +374,7 @@ def generate_launch_description() -> LaunchDescription:
             'dispatch_entrances',
             default_value='auto',
             choices=['auto', 'true', 'false'],
-            description='Auto sends explorer_1/2 through entrance_1/2 in Scout parallel SLAM mode.',
+            description='Auto enables the two fixed room visits in Scout parallel SLAM mode.',
         ),
     ]
     viewer_arguments = [

@@ -300,6 +300,10 @@ void NavigationSupervisor::control_request(
         if(!task_owned_) return;
         select_source("reactive", "scan");
     }
+    else if(request->mode == "advance") {
+        if(!room_owned_) return;
+        select_source("reactive", "advance");
+    }
     else if(request->mode == "roam") {
         if(room_owned_) {
             response->message = "A reserved room task owns this robot";
@@ -310,7 +314,7 @@ void NavigationSupervisor::control_request(
         select_source("reactive", "roam");
     }
     else {
-        response->message = "Expected task, release, hold, scan or roam";
+        response->message = "Expected task, release, hold, scan, advance or roam";
         return;
     }
     response->accepted = true;

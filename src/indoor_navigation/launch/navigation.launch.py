@@ -39,6 +39,12 @@ def prepare(context: LaunchContext) -> list:
         for costmap in ('local_costmap', 'global_costmap'):
             parameters[costmap][costmap]['ros__parameters']['static_layer'][
                 'footprint_clearing_enabled'] = True
+    if LaunchConfiguration('prefer_live_observations').perform(context) == 'true':
+        # Humble's overwrite method lets a measured free ray clear an old
+        # static mark in this private costmap. Unknown cells still use /map.
+        for costmap in ('local_costmap', 'global_costmap'):
+            parameters[costmap][costmap]['ros__parameters']['obstacle_layer'][
+                'combination_method'] = 0
     # Nav2 nodes share one namespaced YAML file, owned by this launch instance:
     with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as stream:
         yaml.safe_dump({robot: {'nav2': parameters}}, stream)
@@ -177,6 +183,8 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument('test_map', default_value=''),
         DeclareLaunchArgument('enable_room_filter', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('clear_static_footprint', default_value='false',
+                              choices=['true', 'false']),
+        DeclareLaunchArgument('prefer_live_observations', default_value='false',
                               choices=['true', 'false']),
         DeclareLaunchArgument('use_protection_footprint', default_value='false',
                               choices=['true', 'false']),

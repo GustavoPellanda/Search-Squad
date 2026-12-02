@@ -15,7 +15,7 @@
 #include <squad_interfaces/msg/safety_state.hpp>
 
 /*
-Permanent LiDAR obstacle response. Roaming, scanning and managed holds produce
+Permanent LiDAR obstacle response. Roaming, straight advances, scans and holds produce
 commands upstream of protection. No task completion or lifetime timer lives here.
 */
 class ReactiveController : public rclcpp::Node
@@ -38,6 +38,8 @@ class ReactiveController : public rclcpp::Node
     void safety_callback(squad_interfaces::msg::SafetyState::ConstSharedPtr message);
     void control_loop();
     bool scan_is_fresh(double ros_time) const;
+    bool forward_is_blocked() const;
+    double forward_velocity() const;
     geometry_msgs::msg::Twist calculate_velocity();
     void report_state(const std::string & state);
 
@@ -253,7 +255,8 @@ void ReactiveController::lease_callback(
     }
     const double age = (now() - rclcpp::Time(message->header.stamp)).seconds();
     const bool known_mode = message->reactive_mode == "hold" ||
-        message->reactive_mode == "roam" || message->reactive_mode == "scan";
+        message->reactive_mode == "roam" || message->reactive_mode == "scan" ||
+        message->reactive_mode == "advance";
     if(age < -0.05 || age > 0.35 || !known_mode) {
         reactive_mode_ = "hold";
         return;
@@ -291,6 +294,14 @@ void ReactiveController::control_loop()
     if(!enabled || !scan_is_fresh(now().seconds())) {
         report_state("HOLD");
     }
+    else if(managed_ && reactive_mode_ == "advance") {
+        // RoomExplorer bounds direction and distance in map. Stop at an
+        // obstacle to keep the robot on its current line through the room:
+        if(!forward_is_blocked()) command.linear.x = forward_velocity();
+        // Report the selected maneuver once. RoomExplorer reports lack of progress
+        // at its deadline, independently of short braking-envelope interventions:
+        report_state("ROOM_ADVANCE_REQUESTED");
+    }
     else if(managed_ && reactive_mode_ == "scan") {
         // A 360-degree LiDAR can observe while stopped in a confined passage.
         // Rotate only when the complete safety envelope has clearance at every yaw:
@@ -322,18 +333,35 @@ bool ReactiveController::scan_is_fresh(double ros_time) const
 }
 
 
+// Honor the front sector and the gate's more detailed braking envelope:
+bool ReactiveController::forward_is_blocked() const
+{
+    const double safety_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - safety_arrival_).count();
+    return front_clearance_ <= stop_distance_ || (forward_blocked_ && safety_age < 0.5);
+}
+
+
+// Interpolate speed across the slowdown band after the caller checks for a stop:
+double ReactiveController::forward_velocity() const
+{
+    const double clearance_above_stop = front_clearance_ - stop_distance_;
+    const double slowdown_interval = slow_distance_ - stop_distance_;
+    return forward_speed_ * std::clamp(
+        clearance_above_stop / slowdown_interval, MIN_FORWARD_SPEED_RATIO, 1.0);
+}
+
+
 // Keep a chosen turn until the front clears; otherwise scale forward speed by clearance:
 geometry_msgs::msg::Twist ReactiveController::calculate_velocity()
 {
-    const bool safety_blocked = forward_blocked_ && std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - safety_arrival_).count() < 0.5;
-    if(motion_state_ == MotionState::FORWARD &&
-        (front_clearance_ <= stop_distance_ || safety_blocked)) {
+    const bool blocked = forward_is_blocked();
+    if(motion_state_ == MotionState::FORWARD && blocked) {
         motion_state_ = MotionState::TURNING;
         turn_direction_ = left_clearance_ >= right_clearance_ ? 1.0 : -1.0;
     }
     if(motion_state_ == MotionState::TURNING && front_clearance_ >= release_distance_ &&
-        !safety_blocked) {
+        !blocked) {
         motion_state_ = MotionState::FORWARD;
     }
 
@@ -351,14 +379,7 @@ geometry_msgs::msg::Twist ReactiveController::calculate_velocity()
         }
     }
     else {
-        const double clearance_above_stop = front_clearance_ - stop_distance_;
-        const double slowdown_interval = slow_distance_ - stop_distance_;
-        const double speed_ratio = std::clamp(
-            clearance_above_stop / slowdown_interval,
-            MIN_FORWARD_SPEED_RATIO,
-            1.0
-        );
-        command.linear.x = forward_speed_ * speed_ratio;
+        command.linear.x = forward_velocity();
         report_state(front_clearance_ < slow_distance_ ? "SLOWING" : "FORWARD");
     }
     return command;

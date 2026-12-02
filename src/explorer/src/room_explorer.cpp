@@ -24,9 +24,9 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 /*
-One room task owns approach, entry, frontier observations, completion and return.
-All goals go through navigation_supervisor. This node never publishes cmd_vel,
-never reads the world file, and never treats a navigation mask as an observed wall.
+Own one room task through observation and return. The fixed fleet dispatch hands
+over after entry for a brief reactive visit. The standalone room profile also
+handles approach, entry and frontier navigation. Motion uses the supervisor.
 */
 class RoomExplorer : public rclcpp::Node
 {
@@ -41,10 +41,16 @@ class RoomExplorer : public rclcpp::Node
     using Navigate = nav2_msgs::action::NavigateToPose;
     using Plan = nav2_msgs::action::ComputePathToPose;
     using NavHandle = rclcpp_action::ClientGoalHandle<Navigate>;
-    enum class Stage { IDLE, CLAIM, APPROACH, ENTER, OBSERVE, CHECK_PATH, EXPLORE,
-        RETURN, EXIT, REPORT, CANCEL_WAIT, FAULT };
+    enum class Stage { IDLE, CLAIM, APPROACH, ENTER, BRIEF_ADVANCE, BRIEF_OBSERVE,
+        OBSERVE, CHECK_PATH, EXPLORE,
+        RETURN, BRIEF_EXIT, EXIT, REPORT, CANCEL_WAIT, FAULT };
     static constexpr double SUPERVISOR_TIMEOUT_SECONDS = 0.8;
     static constexpr double CONTROL_ACK_TIMEOUT_SECONDS = 3.0;
+    static constexpr double BRIEF_ADVANCE_DISTANCE = 0.50;
+    static constexpr double BRIEF_ADVANCE_SECONDS = 8.0;
+    static constexpr double BRIEF_MIN_PROGRESS = 0.12;
+    static constexpr double BRIEF_HEADING_LIMIT = 0.65;
+    static constexpr double BRIEF_EXIT_SECONDS = 16.0;
 
     rclcpp_action::GoalResponse receive_task(
         const rclcpp_action::GoalUUID &, std::shared_ptr<const Task::Goal> goal
@@ -61,6 +67,10 @@ class RoomExplorer : public rclcpp::Node
     void navigation_response(const NavHandle::SharedPtr & handle, std::uint64_t generation);
     void navigation_result(const NavHandle::WrappedResult & result, std::uint64_t generation);
     void control_loop();
+    void start_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
+    void advance_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
+    void observe_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
+    void cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose);
     void start_observation();
     void check_path(const geometry_msgs::msg::PoseStamped & pose);
     void path_result(const rclcpp_action::ClientGoalHandle<Plan>::WrappedResult & result,
@@ -78,6 +88,7 @@ class RoomExplorer : public rclcpp::Node
     std::string phase() const;
 
     double doorway_depth(const geometry_msgs::msg::Point & point) const;
+    double doorway_yaw() const;
     geometry_msgs::msg::PoseStamped exit_facing_pose(
         const geometry_msgs::msg::PoseStamped & pose) const;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_publisher_;
@@ -112,6 +123,8 @@ class RoomExplorer : public rclcpp::Node
     int stable_checks_ = 0;
     int failed_goals_ = 0;
     int maximum_failures_ = 6;
+    bool brief_visit_ = false;
+    double brief_entry_depth_ = 0.0;
     double clearance_ = 0.40;
     double passage_clearance_ = 0.40;
     double minimum_frontier_ = 0.30;
@@ -155,6 +168,7 @@ RoomExplorer::RoomExplorer()
     minimum_frontier_ = declare_parameter("minimum_frontier_length", 0.30);
     observation_seconds_ = declare_parameter("observation_seconds", 2.5);
     exploration_timeout_ = declare_parameter("exploration_timeout", 600.0);
+    brief_visit_ = declare_parameter("brief_visit", false);
     maximum_failures_ = declare_parameter("maximum_failed_goals", 6);
     observation_tree_ = declare_parameter("observation_behavior_tree", "");
     validate_parameters();
@@ -446,6 +460,111 @@ void RoomExplorer::navigation_result(
 }
 
 
+// Start from the measured pose after the dispatcher hands over the stopped robot:
+void RoomExplorer::start_brief_visit(const geometry_msgs::msg::PoseStamped & pose)
+{
+    // Confirm the actual center is beyond the guarded footprint and near the
+    // assigned ingress point before enabling motion deeper into this room:
+    const auto & entry = assignment_.entry.pose.position;
+    const auto & position = pose.pose.position;
+    brief_entry_depth_ = doorway_depth(position);
+    if(brief_entry_depth_ < clearance_ ||
+        std::hypot(position.x - entry.x, position.y - entry.y) > 0.15) {
+        fault("ENTRY_NOT_CONFIRMED");
+        return;
+    }
+    entered_ = true;
+    entered_time_ = now().seconds();
+    observation_start_ = -1.0;
+    mapping_status_ = "IN_PROGRESS";
+    transition(Stage::BRIEF_ADVANCE, "Advancing inward under LiDAR control");
+}
+
+
+// Bound straight travel by its inward projection, heading and elapsed time:
+void RoomExplorer::advance_brief_visit(const geometry_msgs::msg::PoseStamped & pose)
+{
+    const double depth = doorway_depth(pose.pose.position);
+    if(depth < clearance_) {
+        fault("ENTRY_CLEARANCE_LOST");
+        return;
+    }
+    const auto & heading = pose.pose.orientation;
+    const double yaw = 2.0 * std::atan2(heading.z, heading.w);
+    // Allow Nav2's heading tolerance and small SLAM corrections while requiring
+    // the straight motion to project mostly inward onto the doorway normal:
+    const bool facing_inward = std::cos(yaw - doorway_yaw()) >= std::cos(BRIEF_HEADING_LIMIT);
+    const double progress = depth - brief_entry_depth_;
+    const bool advance_elapsed = observation_start_ >= 0.0 &&
+        now().seconds() - observation_start_ >= BRIEF_ADVANCE_SECONDS;
+    if(!facing_inward || progress >= BRIEF_ADVANCE_DISTANCE || advance_elapsed) {
+        if(progress >= BRIEF_MIN_PROGRESS) {
+            reason_ = "SHORT_EXPLORATION";
+        }
+        else {
+            reason_ = facing_inward ? "ADVANCE_BLOCKED" : "ADVANCE_HEADING_LIMIT";
+        }
+        observation_start_ = -1.0;
+        transition(Stage::BRIEF_OBSERVE, "Acquiring LiDAR observations from inside the room");
+        return;
+    }
+    if(mode_ready("advance") && observation_start_ < 0.0) {
+        observation_start_ = now().seconds();
+    }
+}
+
+
+// Change the lease to a scan at the new pose, then hand back to Nav2 for exit:
+void RoomExplorer::observe_brief_visit(const geometry_msgs::msg::PoseStamped & pose)
+{
+    if(doorway_depth(pose.pose.position) < clearance_) {
+        fault("ENTRY_CLEARANCE_LOST");
+        return;
+    }
+    if(observation_start_ < 0.0) {
+        if(mode_ready("scan")) observation_start_ = now().seconds();
+    }
+    else if(now().seconds() - observation_start_ >= observation_seconds_) {
+        begin_return(reason_);
+    }
+}
+
+
+// Cross the traversed doorway from the outward-facing Nav2 pose using live protection:
+void RoomExplorer::cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose)
+{
+    const double depth = doorway_depth(pose.pose.position);
+    const double outside_goal = doorway_depth(assignment_.approach.pose.position);
+    if(depth <= outside_goal) {
+        if(mode_ready("hold")) finish_task(depth < -passage_clearance_);
+        return;
+    }
+
+    const auto & heading = pose.pose.orientation;
+    const double yaw = 2.0 * std::atan2(heading.z, heading.w);
+    const double inward_yaw = doorway_yaw();
+    const double heading_projection = std::cos(yaw - inward_yaw);
+    // Reject diagonal or inward travel. While in the throat, the lateral
+    // projection must also keep the guarded footprint between the jambs:
+    const auto & threshold = assignment_.threshold.pose.position;
+    const double dx = pose.pose.position.x - threshold.x;
+    const double dy = pose.pose.position.y - threshold.y;
+    const double lateral = -std::sin(inward_yaw) * dx + std::cos(inward_yaw) * dy;
+    const bool outside_jamb_margin = std::abs(depth) <= clearance_ &&
+        std::abs(lateral) > assignment_.doorway_width / 2.0 - clearance_;
+    if(heading_projection > -std::cos(BRIEF_HEADING_LIMIT) || outside_jamb_margin) {
+        fault("EXIT_ALIGNMENT_LOST");
+        return;
+    }
+    if(observation_start_ < 0.0) {
+        if(mode_ready("advance")) observation_start_ = now().seconds();
+    }
+    else if(now().seconds() - observation_start_ >= BRIEF_EXIT_SECONDS) {
+        fault("EXIT_TIMEOUT");
+    }
+}
+
+
 // Scanning is an explicit maneuver and cannot run concurrently with navigation:
 void RoomExplorer::start_observation()
 {
@@ -641,8 +760,13 @@ void RoomExplorer::control_loop()
         }
         if(ready && supervisor_ready && nav_client_->action_server_is_ready() &&
             mode_ready("task")) {
-            publish_mask();
-            navigate(assignment_.approach, Stage::APPROACH);
+            if(brief_visit_) {
+                start_brief_visit(pose);
+            }
+            else {
+                publish_mask();
+                navigate(assignment_.approach, Stage::APPROACH);
+            }
         }
         return;
     }
@@ -656,6 +780,7 @@ void RoomExplorer::control_loop()
         return;
     }
     if(cancel_requested_ && stage_ != Stage::RETURN && stage_ != Stage::EXIT &&
+        stage_ != Stage::BRIEF_EXIT &&
         stage_ != Stage::CANCEL_WAIT) {
         transition(Stage::CANCEL_WAIT, "Task canceled; waiting for navigation to stop");
     }
@@ -672,13 +797,20 @@ void RoomExplorer::control_loop()
     const double limit = assignment_.exploration_timeout > 0.0 ?
         assignment_.exploration_timeout : exploration_timeout_;
     const bool exploring = stage_ == Stage::OBSERVE || stage_ == Stage::CHECK_PATH ||
-        stage_ == Stage::EXPLORE;
+        stage_ == Stage::EXPLORE || stage_ == Stage::BRIEF_ADVANCE ||
+        stage_ == Stage::BRIEF_OBSERVE;
     if(entered_ && exploring && now().seconds() - entered_time_ > limit) {
         cancel_requested_ = true;
         reason_ = "TIME_LIMIT";
         return;
     }
-    if(stage_ == Stage::APPROACH && nav_done_) {
+    if(stage_ == Stage::BRIEF_ADVANCE) {
+        advance_brief_visit(pose);
+    }
+    else if(stage_ == Stage::BRIEF_OBSERVE) {
+        observe_brief_visit(pose);
+    }
+    else if(stage_ == Stage::APPROACH && nav_done_) {
         if(!nav_success_) {
             fault("APPROACH_FAILED");
         }
@@ -719,9 +851,15 @@ void RoomExplorer::control_loop()
         if(nav_done_) {
             if(!nav_success_) fault("RETURN_FAILED");
             else if(mode_ready("hold")) {
-                mask_active_ = false;
-                publish_mask();
-                navigate(exit_facing_pose(assignment_.approach), Stage::EXIT);
+                if(brief_visit_) {
+                    observation_start_ = -1.0;
+                    transition(Stage::BRIEF_EXIT, "Crossing the doorway under LiDAR control");
+                }
+                else {
+                    mask_active_ = false;
+                    publish_mask();
+                    navigate(exit_facing_pose(assignment_.approach), Stage::EXIT);
+                }
             }
         }
         else if(mode_ready("hold")) {
@@ -739,6 +877,9 @@ void RoomExplorer::control_loop()
             }
             navigate(exit_facing_pose(assignment_.entry), Stage::RETURN);
         }
+    }
+    else if(stage_ == Stage::BRIEF_EXIT) {
+        cross_brief_exit(pose);
     }
     else if(stage_ == Stage::EXIT && nav_done_ && mode_ready("hold")) {
         explorer::RoomGeometry geometry(*map_, assignment_.threshold,
@@ -773,11 +914,18 @@ geometry_msgs::msg::PoseStamped RoomExplorer::exit_facing_pose(
 // Confirm crossing using a footprint margin, not just a center point on the doorway line:
 double RoomExplorer::doorway_depth(const geometry_msgs::msg::Point & point) const
 {
-    const auto & q = assignment_.threshold.pose.orientation;
-    const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
-        1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    const double yaw = doorway_yaw();
     return (point.x - assignment_.threshold.pose.position.x) * std::cos(yaw) +
         (point.y - assignment_.threshold.pose.position.y) * std::sin(yaw);
+}
+
+
+// The threshold's map-frame heading points into the assigned room:
+double RoomExplorer::doorway_yaw() const
+{
+    const auto & q = assignment_.threshold.pose.orientation;
+    return std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 
 
@@ -807,10 +955,13 @@ std::string RoomExplorer::phase() const
         case Stage::CLAIM: return "ASSIGNED";
         case Stage::APPROACH: return "GOING_TO_ROOM";
         case Stage::ENTER: return "ENTERING";
+        case Stage::BRIEF_ADVANCE: return "EXPLORING";
+        case Stage::BRIEF_OBSERVE: return "OBSERVING";
         case Stage::OBSERVE: return "OBSERVING";
         case Stage::CHECK_PATH: return "PLANNING_OBSERVATION";
         case Stage::EXPLORE: return "EXPLORING";
         case Stage::RETURN: return "RETURNING";
+        case Stage::BRIEF_EXIT: return "EXITING";
         case Stage::EXIT: return "EXITING";
         case Stage::REPORT: return mapping_status_ == "MAPPED" ? "COMPLETED" : "INCOMPLETE";
         case Stage::CANCEL_WAIT: return "CANCELING";

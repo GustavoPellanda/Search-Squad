@@ -16,8 +16,9 @@ A Fuzzy control system uses the detected walls to guide the Scout throgh corrido
 
 The scout creates a map... 
 
-Dispatcher sends explores to the rooms... (finish)
+Dispatcher sends explores to the rooms...
 
+room_explorer... (finish)
 
 # Lidar Safety package:
 

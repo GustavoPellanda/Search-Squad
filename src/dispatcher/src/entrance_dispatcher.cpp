@@ -17,6 +17,7 @@
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <squad_interfaces/action/explore_room.hpp>
 #include <squad_interfaces/msg/entrance_array.hpp>
 #include <squad_interfaces/msg/robot_event.hpp>
 #include <tf2/exceptions.h>
@@ -24,16 +25,15 @@
 #include <tf2_ros/transform_listener.h>
 
 /*
-Send one detected entrance to each configured explorer for the preliminary test.
+Send one detected entrance and one brief room visit to each configured explorer.
 
 entrances_callback retains each waiting robot's matching entrance by stable ID.
 dispatch_loop waits for an active navigator, the public navigation action and
 fresh map-to-base TF, then sends one corridor-side approach goal. After arrival
 and supervisor idle acknowledgement, an observed entry point allows a second
-goal just inside the room. Both poses use the doorway's inward normal.
-Only the existing navigation supervisor may forward it to Nav2 and select motion.
-Repeated entrance snapshots cannot resend an attempted goal. Rejection or failure
-is reported for owner review; there is no retry, reassignment or room exploration.
+goal just inside the room. After the second handover, send the same doorway and
+poses to the robot's ExploreRoom action. Each robot progresses independently.
+Retained entrance snapshots cannot repeat a phase or reassign a room.
 */
 class EntranceDispatcher : public rclcpp::Node
 {
@@ -45,20 +45,30 @@ class EntranceDispatcher : public rclcpp::Node
 
     using Navigate = nav2_msgs::action::NavigateToPose;
     using GoalHandle = rclcpp_action::ClientGoalHandle<Navigate>;
+    using Explore = squad_interfaces::action::ExploreRoom;
+    using VisitHandle = rclcpp_action::ClientGoalHandle<Explore>;
     using GetState = lifecycle_msgs::srv::GetState;
     using Entrance = squad_interfaces::msg::Entrance;
-    enum class Stage { WAITING, APPROACH_SENT, ENTRY_READY, ENTRY_SENT, FINISHED };
+    enum class Stage {
+        WAITING, APPROACH_SENT, ENTRY_READY, ENTRY_SENT, VISIT_READY, VISIT_SENT, FINISHED
+    };
+    static constexpr std::chrono::seconds VISIT_HANDOVER_TIMEOUT{15};
 
     struct Assignment {
         std::string robot;
         std::string entrance_id;
+        std::string visit_id;
         Stage stage = Stage::WAITING;
         std::optional<Entrance> entrance;
+        geometry_msgs::msg::PoseStamped approach;
+        geometry_msgs::msg::PoseStamped entry;
         bool navigator_active = false;
         bool navigator_idle = false;
         bool state_request_pending = false;
         std::chrono::steady_clock::time_point last_state_request{};
+        std::chrono::steady_clock::time_point entry_completed_at{};
         rclcpp_action::Client<Navigate>::SharedPtr navigation;
+        rclcpp_action::Client<Explore>::SharedPtr exploration;
         rclcpp::Client<GetState>::SharedPtr navigator_state;
         nav_msgs::msg::OccupancyGrid::ConstSharedPtr costmap;
         rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_subscription;
@@ -81,8 +91,11 @@ class EntranceDispatcher : public rclcpp::Node
     void send_assignment(std::size_t index, const geometry_msgs::msg::PoseStamped & pose);
     void goal_response(std::size_t index, const GoalHandle::SharedPtr & goal);
     void goal_result(std::size_t index, const GoalHandle::WrappedResult & result);
+    void send_visit(std::size_t index);
+    void visit_response(std::size_t index, const VisitHandle::SharedPtr & goal);
+    void visit_result(std::size_t index, const VisitHandle::WrappedResult & result);
     void report(const Assignment & assignment, const std::string & phase,
-        const std::string & detail);
+        const std::string & detail, const Explore::Result * visit_result = nullptr);
 
     double entry_distance_ = 0.0;  // Metres past the threshold into the room.
     double approach_distance_ = 0.0;  // Metres before the threshold in the corridor.
@@ -174,6 +187,9 @@ void EntranceDispatcher::initialize_communication()
         assignment.navigation = rclcpp_action::create_client<Navigate>(
             this, assignment.robot + "/navigate_to_pose"
         );
+        assignment.exploration = rclcpp_action::create_client<Explore>(
+            this, assignment.robot + "/explore_room"
+        );
         assignment.navigator_state = create_client<GetState>(
             assignment.robot + "/nav2/bt_navigator/get_state"
         );
@@ -250,6 +266,17 @@ void EntranceDispatcher::dispatch_loop()
     for(std::size_t index = 0; index < assignments_.size(); ++index) {
         auto & assignment = assignments_[index];
         if(!assignment.entrance) continue;
+        if(assignment.stage == Stage::VISIT_READY) {
+            if(assignment.navigator_idle && assignment.exploration->action_server_is_ready()) {
+                send_visit(index);
+            }
+            else if(std::chrono::steady_clock::now() - assignment.entry_completed_at >=
+                VISIT_HANDOVER_TIMEOUT) {
+                assignment.stage = Stage::FINISHED;
+                report(assignment, "ROOM_VISIT_FAILED", "Exploration handover timed out");
+            }
+            continue;
+        }
         if(assignment.stage == Stage::ENTRY_READY) {
             if(assignment.navigator_idle && localization_is_ready(assignment) &&
                 assignment.navigation->action_server_is_ready()) {
@@ -392,6 +419,12 @@ void EntranceDispatcher::send_assignment(
     Navigate::Goal goal;
     const bool entering = assignment.stage == Stage::ENTRY_READY;
     goal.pose = pose;
+    if(entering) {
+        assignment.entry = pose;
+    }
+    else {
+        assignment.approach = pose;
+    }
     rclcpp_action::Client<Navigate>::SendGoalOptions options;
     options.goal_response_callback = std::bind(
         &EntranceDispatcher::goal_response, this, index, std::placeholders::_1
@@ -418,7 +451,7 @@ void EntranceDispatcher::goal_response(std::size_t index, const GoalHandle::Shar
 }
 
 
-// Report arrival or the terminal failure; the supervisor restores hold when navigation finishes:
+// Wait for the supervisor to finish stopping before granting the room action control:
 void EntranceDispatcher::goal_result(std::size_t index, const GoalHandle::WrappedResult & result)
 {
     auto & assignment = assignments_[index];
@@ -429,8 +462,9 @@ void EntranceDispatcher::goal_result(std::size_t index, const GoalHandle::Wrappe
                 "Approach reached; waiting for an observed entry point");
         }
         else {
-            assignment.stage = Stage::FINISHED;
-            report(assignment, "ROOM_ENTERED", "Reached the entry pose; waiting inside the room");
+            assignment.stage = Stage::VISIT_READY;
+            assignment.entry_completed_at = std::chrono::steady_clock::now();
+            report(assignment, "ROOM_ENTERED", "Reached the entry pose; waiting for handover");
         }
     }
     else {
@@ -443,20 +477,74 @@ void EntranceDispatcher::goal_result(std::size_t index, const GoalHandle::Wrappe
 }
 
 
+// Preserve the detected threshold and the actual goals selected for this entrance:
+void EntranceDispatcher::send_visit(std::size_t index)
+{
+    auto & assignment = assignments_[index];
+    assignment.visit_id = assignment.entrance_id + "/" + std::to_string(now().nanoseconds());
+    Explore::Goal goal;
+    goal.task_id = assignment.visit_id;
+    goal.threshold.header = assignment.entrance->header;
+    goal.threshold.pose = assignment.entrance->pose;
+    goal.approach = assignment.approach;
+    goal.entry = assignment.entry;
+    goal.doorway_width = assignment.entrance->width;
+    rclcpp_action::Client<Explore>::SendGoalOptions options;
+    options.goal_response_callback = std::bind(
+        &EntranceDispatcher::visit_response, this, index, std::placeholders::_1
+    );
+    options.result_callback = std::bind(
+        &EntranceDispatcher::visit_result, this, index, std::placeholders::_1
+    );
+    assignment.stage = Stage::VISIT_SENT;
+    assignment.exploration->async_send_goal(goal, options);
+    report(assignment, "ROOM_VISIT_ASSIGNED", "Starting brief exploration in " +
+        assignment.entrance_id);
+}
+
+
+// A rejected visit leaves the fixed assignment stopped at its interior entry:
+void EntranceDispatcher::visit_response(std::size_t index, const VisitHandle::SharedPtr & goal)
+{
+    if(goal) return;
+    auto & assignment = assignments_[index];
+    assignment.stage = Stage::FINISHED;
+    report(assignment, "ROOM_VISIT_FAILED", "Room exploration action rejected the task");
+}
+
+
+// Require a confirmed exit independently of the partial mapping result:
+void EntranceDispatcher::visit_result(std::size_t index, const VisitHandle::WrappedResult & result)
+{
+    auto & assignment = assignments_[index];
+    assignment.stage = Stage::FINISHED;
+    const bool returned = result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result &&
+        result.result->returned && result.result->passage_clear;
+    report(assignment, returned ? "ROOM_VISIT_RETURNED" : "ROOM_VISIT_FAILED",
+        result.result ? result.result->reason : "Room action ended without a result",
+        result.result.get());
+}
+
+
 // Expose only assignment milestones in the existing mission log, never periodic goal chatter:
 void EntranceDispatcher::report(
     const Assignment & assignment,
     const std::string & phase,
-    const std::string & detail
+    const std::string & detail,
+    const Explore::Result * visit_result
 )
 {
     squad_interfaces::msg::RobotEvent event;
     event.header.frame_id = "map";
     event.header.stamp = now();
     event.robot = assignment.robot;
-    event.task_id = assignment.entrance_id;
+    event.task_id = assignment.visit_id.empty() ? assignment.entrance_id : assignment.visit_id;
     event.phase = phase;
     event.detail = detail;
+    if(visit_result) {
+        event.mapping_status = visit_result->mapping_status;
+        event.returned = visit_result->returned;
+    }
     event_publisher_->publish(event);
     RCLCPP_INFO(
         get_logger(),
