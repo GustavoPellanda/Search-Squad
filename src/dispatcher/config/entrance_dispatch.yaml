@@ -1,8 +1,7 @@
 entrance_dispatcher:
   ros__parameters:
-    # Fixed preliminary assignments; these are entrance IDs, never map coordinates.
+    # Eligible explorers; detected entrances are queued independently of robot names.
     robots: [explorer_1, explorer_2]
-    entrance_ids: [entrance_1, entrance_2]
     approach_distance: 0.55
     # Stop just inside the room after crossing its detected threshold.
     entry_distance: 0.40

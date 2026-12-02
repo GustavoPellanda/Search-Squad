@@ -5,7 +5,7 @@ source fixed; reactive starts standalone roaming. Navigation and room add live
 mapping and a supervisor that owns command selection. Navigation roams when idle;
 room waits for an assignment. The other robots keep their hold command source.
 The default starts fuzzy Scout following, parallel individual SLAM, one shared
-map and fixed entrance assignments with brief room visits for both explorers.
+map and queued entrance assignments with brief room visits for both explorers.
 dispatch_entrances:=false retains Scout-only motion. Other legacy profiles retain
 their command selection and assisted mapping.
 """
@@ -180,7 +180,7 @@ def create_robot_actions(
 
 
 def create_entrance_dispatch_actions() -> list:
-    """Start two independent supervised navigators and their brief room visits."""
+    """Start two independent supervised navigators and dispatch queued doorways."""
     actions = []
     for robot in ('explorer_1', 'explorer_2'):
         actions.append(include(
@@ -374,7 +374,7 @@ def generate_launch_description() -> LaunchDescription:
             'dispatch_entrances',
             default_value='auto',
             choices=['auto', 'true', 'false'],
-            description='Auto enables the two fixed room visits in Scout parallel SLAM mode.',
+            description='Auto queues detected rooms for both explorers in Scout parallel SLAM mode.',
         ),
     ]
     viewer_arguments = [

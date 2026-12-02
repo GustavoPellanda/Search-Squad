@@ -68,6 +68,8 @@ class RoomExplorer : public rclcpp::Node
     void navigation_result(const NavHandle::WrappedResult & result, std::uint64_t generation);
     void control_loop();
     void start_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
+    bool anchor_brief_doorway(const rclcpp::Time & stamp);
+    bool read_brief_odometry(const rclcpp::Time & stamp, double & depth, double & heading);
     void advance_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
     void observe_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
     void cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose);
@@ -125,6 +127,8 @@ class RoomExplorer : public rclcpp::Node
     int maximum_failures_ = 6;
     bool brief_visit_ = false;
     double brief_entry_depth_ = 0.0;
+    geometry_msgs::msg::Point brief_door_in_odom_;
+    double brief_inward_yaw_in_odom_ = 0.0;
     double clearance_ = 0.40;
     double passage_clearance_ = 0.40;
     double minimum_frontier_ = 0.30;
@@ -473,11 +477,62 @@ void RoomExplorer::start_brief_visit(const geometry_msgs::msg::PoseStamped & pos
         fault("ENTRY_NOT_CONFIRMED");
         return;
     }
+    if(!anchor_brief_doorway(rclcpp::Time(pose.header.stamp))) {
+        fault("ENTRY_ODOMETRY_UNAVAILABLE");
+        return;
+    }
     entered_ = true;
     entered_time_ = now().seconds();
     observation_start_ = -1.0;
     mapping_status_ = "IN_PROGRESS";
     transition(Stage::BRIEF_ADVANCE, "Advancing inward under LiDAR control");
+}
+
+
+// Freeze the map doorway in encoder odometry at the confirmed entry timestamp:
+bool RoomExplorer::anchor_brief_doorway(const rclcpp::Time & stamp)
+{
+    try {
+        const auto transform = buffer_.lookupTransform(robot_ + "/odom", "map", stamp);
+        const auto & rotation = transform.transform.rotation;
+        const auto & origin = transform.transform.translation;
+        const auto & door = assignment_.threshold.pose.position;
+        const double yaw = 2.0 * std::atan2(rotation.z, rotation.w);
+        // Apply the planar map-to-odom transform to the door center and inward normal:
+        brief_door_in_odom_.x = origin.x + std::cos(yaw) * door.x - std::sin(yaw) * door.y;
+        brief_door_in_odom_.y = origin.y + std::sin(yaw) * door.x + std::cos(yaw) * door.y;
+        brief_inward_yaw_in_odom_ = yaw + doorway_yaw();
+        return std::isfinite(brief_door_in_odom_.x) && std::isfinite(brief_door_in_odom_.y) &&
+            std::isfinite(brief_inward_yaw_in_odom_);
+    }
+    catch(const tf2::TransformException &) {
+        return false;
+    }
+}
+
+
+// Project the encoder pose onto the doorway as measured at entry, at the map pose's time:
+bool RoomExplorer::read_brief_odometry(
+    const rclcpp::Time & stamp, double & depth, double & heading
+)
+{
+    try {
+        const auto transform = buffer_.lookupTransform(
+            robot_ + "/odom", robot_ + "/base_footprint", stamp
+        );
+        const auto & position = transform.transform.translation;
+        const auto & rotation = transform.transform.rotation;
+        const double dx = position.x - brief_door_in_odom_.x;
+        const double dy = position.y - brief_door_in_odom_.y;
+        depth = dx * std::cos(brief_inward_yaw_in_odom_) +
+            dy * std::sin(brief_inward_yaw_in_odom_);
+        const double yaw = 2.0 * std::atan2(rotation.z, rotation.w);
+        heading = std::cos(yaw - brief_inward_yaw_in_odom_);
+        return std::isfinite(depth) && std::isfinite(heading);
+    }
+    catch(const tf2::TransformException &) {
+        return false;
+    }
 }
 
 
@@ -534,9 +589,23 @@ void RoomExplorer::observe_brief_visit(const geometry_msgs::msg::PoseStamped & p
 void RoomExplorer::cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose)
 {
     const double depth = doorway_depth(pose.pose.position);
+    double odometry_depth = 0.0;
+    double odometry_heading = 0.0;
+    if(!read_brief_odometry(rclcpp::Time(pose.header.stamp), odometry_depth, odometry_heading)) {
+        fault("EXIT_ODOMETRY_UNAVAILABLE");
+        return;
+    }
+    // A SLAM correction must not move the robot across the threshold in map
+    // alone. Allow estimates to differ by at most the configured body margin:
+    if(std::abs(depth - odometry_depth) > clearance_) {
+        fault("EXIT_LOCALIZATION_INCONSISTENT");
+        return;
+    }
     const double outside_goal = doorway_depth(assignment_.approach.pose.position);
     if(depth <= outside_goal) {
-        if(mode_ready("hold")) finish_task(depth < -passage_clearance_);
+        if(mode_ready("hold")) {
+            finish_task(depth < -passage_clearance_ && odometry_depth < -passage_clearance_);
+        }
         return;
     }
 
@@ -552,7 +621,9 @@ void RoomExplorer::cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose
     const double lateral = -std::sin(inward_yaw) * dx + std::cos(inward_yaw) * dy;
     const bool outside_jamb_margin = std::abs(depth) <= clearance_ &&
         std::abs(lateral) > assignment_.doorway_width / 2.0 - clearance_;
-    if(heading_projection > -std::cos(BRIEF_HEADING_LIMIT) || outside_jamb_margin) {
+    const double outward_limit = -std::cos(BRIEF_HEADING_LIMIT);
+    if(heading_projection > outward_limit || odometry_heading > outward_limit ||
+        outside_jamb_margin) {
         fault("EXIT_ALIGNMENT_LOST");
         return;
     }

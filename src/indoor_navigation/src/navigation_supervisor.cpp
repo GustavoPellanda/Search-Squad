@@ -288,7 +288,9 @@ void NavigationSupervisor::control_request(
         select_source("hold");
     }
     else if(request->mode == "release") {
-        task_owned_ = true;
+        // Keep the explorer stationary. With roaming disabled, release makes
+        // it eligible to report WAITING_FOR_TASK again after each Nav2 goal:
+        task_owned_ = roam_on_idle_;
         room_owned_ = false;
         select_source("hold");
     }

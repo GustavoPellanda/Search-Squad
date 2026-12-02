@@ -6,6 +6,8 @@
 
 - Às vezes as rotas dos explorers não ficam otimizadas porque o scout deixa uns pequenos espaços não mapeados por onde ele passou. Não decidi o que fazer em relação a isso ainda. 
 
+- Lembrar de escrever sobre a organização das tasks com IDs.
+
 # System overview:
 
 Every robot in the squad has a base anti-colison system, to prevent them from crashing into walls or obstacles. Using their Lidar sensors, they will stop if they're too close from an object in front of them. {Package: Lidar Safety}
