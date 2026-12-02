@@ -27,3 +27,8 @@ geometry_msgs/Point[] left_segments
 geometry_msgs/Point[] right_segments
 geometry_msgs/Point[] left_openings
 geometry_msgs/Point[] right_openings
+# Confirmed perpendicular continuation from distinct scans. Zero means unavailable.
+int8 bend_direction
+# At the intersection of the axes, with +X pointing into the new leg.
+# Valid only for bend_direction +1 (left) or -1 (right).
+geometry_msgs/Pose bend_axis

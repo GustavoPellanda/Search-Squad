@@ -13,6 +13,15 @@ constexpr int MAX_SPLIT_DEPTH = 12;
 constexpr double HEADING_UPDATE_GAIN = 0.25;
 constexpr double FULL_CONFIDENCE_SUPPORT = 3.0;  // Metres of associated wall support.
 constexpr double TERMINAL_COVERAGE_FRACTION = 0.75;
+constexpr double BEND_MOUTH_TOLERANCE = 0.32;  // Metres from the turn-side wall plane.
+constexpr double BEND_PROBE_DEPTH = 0.50;  // Metres beyond that plane.
+constexpr double BEND_RAY_MARGIN = 0.15;  // Clearance from either side of the mouth.
+constexpr double BEND_MIN_WIDTH_RATIO = 0.70;
+constexpr double BEND_MAX_WIDTH_RATIO = 1.35;
+constexpr int BEND_MIN_CLEAR_RAYS = 3;
+constexpr int BEND_MIN_SCANS = 3;
+constexpr double BEND_MAX_SCAN_GAP = 0.40;  // Seconds between supporting acquisitions.
+constexpr double BEND_MAX_INTERSECTION_SHIFT = 0.25;  // Metres in encoder odom.
 
 // Return a signed angle without changing its physical orientation:
 double wrap_angle(double angle)
@@ -25,6 +34,15 @@ double wrap_angle(double angle)
 double distance(const Point & first, const Point & second)
 {
     return std::hypot(first.x - second.x, first.y - second.y);
+}
+
+
+// The local x axis follows the incoming corridor. Local y points into the tested side:
+Point in_bend_frame(const Point & point, const Point & origin, const Point & tangent, int side)
+{
+    const double dx = point.x - origin.x;
+    const double dy = point.y - origin.y;
+    return {tangent.x * dx + tangent.y * dy, side * (-tangent.y * dx + tangent.x * dy)};
 }
 }  // namespace
 
@@ -61,6 +79,15 @@ void CorridorGeometry::reset()
     previous_time_ = -1.0;
     left_ = WallTrack{};
     right_ = WallTrack{};
+    reset_bend();
+}
+
+
+// Invalid inputs withdraw bend evidence without throwing away longitudinal walls:
+void CorridorGeometry::reset_bend()
+{
+    previous_bend_.reset();
+    bend_scan_count_ = 0;
 }
 
 
@@ -68,7 +95,8 @@ void CorridorGeometry::reset()
 CorridorEstimate CorridorGeometry::estimate(
     const std::vector<Point> & points,
     const Pose2D & robot,
-    double scan_time
+    double scan_time,
+    const std::optional<Point> & scan_origin
 )
 {
     // Reject unusable poses and duplicate acquisitions before updating history:
@@ -129,6 +157,19 @@ CorridorEstimate CorridorGeometry::estimate(
         association.total_support,
         result
     );
+
+    // A simple elbow has a transverse wall and one side continuation. Keep this
+    // evidence separate from the legacy transverse-wall candidate used by control:
+    std::optional<CorridorBend> measured_bend;
+    if(result.terminal_candidate && scan_origin &&
+        std::isfinite(scan_origin->x) && std::isfinite(scan_origin->y)) {
+        const auto left = measure_bend(segments, points, *scan_origin, result, 1);
+        const auto right = measure_bend(segments, points, *scan_origin, result, -1);
+        if(left.has_value() != right.has_value()) {
+            measured_bend = left ? left : right;
+        }
+    }
+    result.bend = confirm_bend(measured_bend, scan_time);
     return result;
 }
 
@@ -464,5 +505,143 @@ bool CorridorGeometry::terminal_wall_evidence(
         if(covered > TERMINAL_COVERAGE_FRACTION * (left - right)) return true;
     }
     return false;
+}
+
+
+// Match the outer wall of a simple elbow with its inner wall beyond the corner:
+std::optional<CorridorBend> CorridorGeometry::measure_bend(
+    const std::vector<LineSegment> & segments,
+    const std::vector<Point> & points,
+    const Point & scan_origin,
+    const CorridorEstimate & estimate,
+    int direction
+) const
+{
+    const Point tangent{std::cos(estimate.heading), std::sin(estimate.heading)};
+    const double mouth = estimate.width / 2.0;
+    std::vector<BendWall> inner_walls;
+    std::vector<BendWall> outer_walls;
+
+    // Project only measured perpendicular segments into the incoming corridor's
+    // coordinates. Compute each wall's forward coordinate at the side plane so
+    // both walls are compared at the same cross-section, even if slightly skewed:
+    const double angular_tolerance = std::sin(configuration_.max_heading_difference);
+    for(const auto & segment : segments) {
+        const double forward_alignment = std::abs(std::cos(segment.heading - estimate.heading));
+        if(forward_alignment >= angular_tolerance) continue;
+        Point near = in_bend_frame(segment.first, estimate.center, tangent, direction);
+        Point far = in_bend_frame(segment.last, estimate.center, tangent, direction);
+        if(near.y > far.y) std::swap(near, far);
+        if(far.y < mouth + BEND_PROBE_DEPTH) continue;
+        const double slope = (far.x - near.x) / (far.y - near.y);
+        const double forward_at_mouth = near.x + (mouth - near.y) * slope;
+        const BendWall wall{forward_at_mouth, slope};
+
+        // The outer wall extends from near the incoming axis into the new leg.
+        // The inner wall starts at the side plane rather than across the old leg:
+        if(near.y <= BEND_MOUTH_TOLERANCE && forward_at_mouth > 0.0) {
+            outer_walls.push_back(wall);
+        }
+        if(std::abs(near.y - mouth) <= BEND_MOUTH_TOLERANCE) {
+            inner_walls.push_back(wall);
+        }
+    }
+
+    // The inside wall can be behind the scanner once the mouth comes into view.
+    // Require similar width and approximately parallel walls before testing rays:
+    for(const auto & outer : outer_walls) {
+        for(const auto & inner : inner_walls) {
+            const double width = outer.forward_at_mouth - inner.forward_at_mouth;
+            const bool comparable_width = width >= BEND_MIN_WIDTH_RATIO * estimate.width &&
+                width <= BEND_MAX_WIDTH_RATIO * estimate.width;
+            const double wall_angle_difference = std::atan(outer.slope) - std::atan(inner.slope);
+            if(!comparable_width ||
+                std::abs(wall_angle_difference) > configuration_.max_heading_difference) {
+                continue;
+            }
+            if(!bend_passage_is_observed(points, scan_origin, estimate, direction, inner, outer)) {
+                continue;
+            }
+
+            // Average the two wall slopes, then extend their centerline back from
+            // the mouth to local y = 0 to find its intersection with the old axis:
+            const double slope = (inner.slope + outer.slope) / 2.0;
+            const double forward = (outer.forward_at_mouth + inner.forward_at_mouth) / 2.0 -
+                mouth * slope;
+            return CorridorBend{
+                {estimate.center.x + forward * tangent.x, estimate.center.y + forward * tangent.y},
+                wrap_angle(estimate.heading + direction * std::atan2(1.0, slope)),
+                direction
+            };
+        }
+    }
+    return std::nullopt;
+}
+
+
+// Confirm that actual LiDAR rays cross the gap and continue between its two walls:
+bool CorridorGeometry::bend_passage_is_observed(
+    const std::vector<Point> & points,
+    const Point & scan_origin,
+    const CorridorEstimate & estimate,
+    int direction,
+    const BendWall & inner,
+    const BendWall & outer
+) const
+{
+    const Point tangent{std::cos(estimate.heading), std::sin(estimate.heading)};
+    const Point origin = in_bend_frame(scan_origin, estimate.center, tangent, direction);
+    const double mouth = estimate.width / 2.0;
+    const double probe = mouth + BEND_PROBE_DEPTH;
+    if(origin.y >= mouth) return false;
+
+    // A finite hit beyond the probe proves the preceding ray was clear. Check
+    // its forward coordinate at both planes, excluding rays grazing either wall:
+    const double first_at_mouth = inner.forward_at_mouth + BEND_RAY_MARGIN;
+    const double last_at_mouth = outer.forward_at_mouth - BEND_RAY_MARGIN;
+    const double first_at_probe = first_at_mouth + BEND_PROBE_DEPTH * inner.slope;
+    const double last_at_probe = last_at_mouth + BEND_PROBE_DEPTH * outer.slope;
+    int clear_rays = 0;
+    for(const auto & point : points) {
+        if(!std::isfinite(point.x) || !std::isfinite(point.y)) continue;
+        const Point hit = in_bend_frame(point, estimate.center, tangent, direction);
+        if(hit.y < probe) continue;
+        const double ray_slope = (hit.x - origin.x) / (hit.y - origin.y);
+        const double at_mouth = origin.x + (mouth - origin.y) * ray_slope;
+        const double at_probe = at_mouth + BEND_PROBE_DEPTH * ray_slope;
+        if(at_mouth > first_at_mouth && at_mouth < last_at_mouth &&
+            at_probe > first_at_probe && at_probe < last_at_probe) {
+            ++clear_rays;
+            if(clear_rays >= BEND_MIN_CLEAR_RAYS) return true;
+        }
+    }
+    return false;
+}
+
+
+// Associate consecutive measurements in odom, where the robot's motion cannot shift the corner:
+std::optional<CorridorBend> CorridorGeometry::confirm_bend(
+    const std::optional<CorridorBend> & measured,
+    double scan_time
+)
+{
+    if(!measured) {
+        reset_bend();
+        return std::nullopt;
+    }
+    const bool recent = previous_bend_ && scan_time - bend_scan_time_ <= BEND_MAX_SCAN_GAP;
+    bool consistent = false;
+    if(recent) {
+        const double shift = distance(measured->intersection, previous_bend_->intersection);
+        const double turn_difference = wrap_angle(measured->heading - previous_bend_->heading);
+        consistent = measured->direction == previous_bend_->direction &&
+            shift <= BEND_MAX_INTERSECTION_SHIFT &&
+            std::abs(turn_difference) <= configuration_.max_heading_difference;
+    }
+    if(!consistent) bend_scan_count_ = 0;
+    previous_bend_ = measured;
+    bend_scan_time_ = scan_time;
+    if(bend_scan_count_ < BEND_MIN_SCANS) ++bend_scan_count_;
+    return bend_scan_count_ >= BEND_MIN_SCANS ? measured : std::nullopt;
 }
 }  // namespace perception

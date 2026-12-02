@@ -299,7 +299,9 @@ CorridorPerception::Observation CorridorPerception::interpret_scan()
 
     // The geometry library fits/associates walls and estimates the corridor axis.
     // Output conversion returns that estimate to the same scan-time robot base:
-    const auto estimate = geometry_->estimate(points, pose, timestamp.seconds());
+    const auto & laser_origin = laser_to_odom.getOrigin();
+    const perception::Point scan_origin{laser_origin.x(), laser_origin.y()};
+    const auto estimate = geometry_->estimate(points, pose, timestamp.seconds(), scan_origin);
     return make_observation(estimate, front_clearance);
 }
 
@@ -418,6 +420,15 @@ CorridorPerception::Observation CorridorPerception::make_observation(
     append_segment_endpoints(estimate.right_segments, observation.right_segments);
     append_segment_endpoints(estimate.left_openings, observation.left_openings);
     append_segment_endpoints(estimate.right_openings, observation.right_openings);
+
+    // The bend is tracked in odom and published in the same scan-time base as the old axis:
+    if(estimate.bend) {
+        observation.bend_direction = estimate.bend->direction;
+        observation.bend_axis.position = point_in_base_frame(estimate.bend->intersection);
+        const double bend_heading = estimate.bend->heading - robot_pose_.yaw;
+        observation.bend_axis.orientation.z = std::sin(bend_heading / 2.0);
+        observation.bend_axis.orientation.w = std::cos(bend_heading / 2.0);
+    }
     return observation;
 }
 
@@ -453,6 +464,7 @@ void CorridorPerception::append_segment_endpoints(
 // Withdraw geometry instead of retaining a previously valid estimate after input loss:
 void CorridorPerception::publish_invalid(const std::string & reason)
 {
+    geometry_->reset_bend();
     Observation observation;
     observation.header.frame_id = base_frame_;
     if(scan_) {
@@ -533,6 +545,24 @@ void CorridorPerception::publish_markers(const Observation & observation)
         0.1F
     ));
 
+    // The arrow starts at the axis intersection and points into the measured new leg:
+    std::vector<geometry_msgs::msg::Point> bend_axis;
+    if(observation.bend_direction != 0) {
+        const auto & orientation = observation.bend_axis.orientation;
+        const double heading = 2 * std::atan2(orientation.z, orientation.w);
+        auto start = observation.bend_axis.position;
+        start.z = 0.08;
+        auto end = start;
+        end.x += 2 * std::cos(heading);
+        end.y += 2 * std::sin(heading);
+        bend_axis = {start, end};
+    }
+    Marker bend = make_lines(6, observation.header, bend_axis, 0.9F, 0.2F, 1.0F);
+    bend.type = Marker::ARROW;
+    bend.scale.y = 0.16;
+    bend.scale.z = 0.24;
+    markers.markers.push_back(bend);
+
     // A short lifetime also removes diagnostics if publication itself stops:
     Marker text;
     text.header = observation.header;
@@ -553,6 +583,9 @@ void CorridorPerception::publish_markers(const Observation & observation)
     }
     if(observation.terminal_wall_candidate) {
         text.text += " | transverse wall candidate";
+    }
+    if(observation.bend_direction != 0) {
+        text.text += observation.bend_direction > 0 ? " | left bend" : " | right bend";
     }
     markers.markers.push_back(text);
     marker_publisher_->publish(markers);

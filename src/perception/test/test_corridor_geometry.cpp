@@ -12,14 +12,40 @@
 namespace
 {
 // Add measured wall support and a missing-return separator in scan order:
-void add_wall(std::vector<perception::Point> & points, double start, double end, double side)
+void add_segment(
+    std::vector<perception::Point> & points,
+    perception::Point first,
+    perception::Point last
+)
 {
     for(int index = 0; index <= 60; ++index) {
         const double fraction = index / 60.0;
-        points.push_back({start + fraction * (end - start), side});
+        points.push_back({
+            first.x + fraction * (last.x - first.x), first.y + fraction * (last.y - first.y)
+        });
     }
     const double unavailable = std::numeric_limits<double>::quiet_NaN();
     points.push_back({unavailable, unavailable});
+}
+
+
+void add_wall(std::vector<perception::Point> & points, double start, double end, double side)
+{
+    add_segment(points, {start, side}, {end, side});
+}
+
+
+// Sample the visible faces of an elbow, including the outer wall on both
+// sides of the LiDAR's angular origin. Mirror the geometry for a right bend:
+std::vector<perception::Point> elbow(int direction)
+{
+    std::vector<perception::Point> points;
+    add_wall(points, -3.0, 0.0, direction * 0.925);
+    add_wall(points, -3.0, 1.75, -direction * 0.925);
+    add_segment(points, {1.75, direction * 0.04}, {1.75, direction * 3.0});
+    add_segment(points, {1.75, -direction * 0.925}, {1.75, -direction * 0.04});
+    add_segment(points, {0.0, direction * 0.925}, {0.0, direction * 2.4});
+    return points;
 }
 
 
@@ -162,6 +188,69 @@ TEST(CorridorGeometry, CloseNoisyTerminalWallRetainsItsShortMeasuredFragments)
         ASSERT_TRUE(estimate.axis_valid);
         EXPECT_TRUE(estimate.terminal_candidate) << "Near-wall sample " << sample;
         EXPECT_NEAR(estimate.width, 1.85, 0.04);
+    }
+}
+
+
+TEST(CorridorGeometry, ConfirmsEitherBendDirectionFromDistinctScans)
+{
+    for(int direction : {1, -1}) {
+        perception::CorridorGeometry geometry({});
+        const auto points = elbow(direction);
+        const perception::Pose2D robot{{0.7, 0.0}, 0.0};
+        const perception::Point laser{0.67, 0.0};
+
+        const auto first = geometry.estimate(points, robot, 1.0, laser);
+        EXPECT_TRUE(first.terminal_candidate);
+        EXPECT_FALSE(first.bend);
+        EXPECT_FALSE(geometry.estimate(points, robot, 1.0, laser).bend);
+        EXPECT_FALSE(geometry.estimate(points, robot, 1.1, laser).bend);
+        const auto confirmed = geometry.estimate(points, robot, 1.2, laser);
+        ASSERT_TRUE(confirmed.bend);
+        EXPECT_EQ(confirmed.bend->direction, direction);
+        EXPECT_NEAR(confirmed.bend->intersection.x, 0.875, 0.01);
+        EXPECT_NEAR(confirmed.bend->intersection.y, 0.0, 0.01);
+        EXPECT_NEAR(confirmed.bend->heading, direction * std::acos(-1.0) / 2.0, 0.01);
+
+        EXPECT_FALSE(geometry.estimate(points, robot, 1.7, laser).bend);
+        EXPECT_FALSE(geometry.estimate({}, robot, 1.8, laser).bend);
+        EXPECT_FALSE(geometry.estimate(points, robot, 1.9, laser).bend);
+    }
+}
+
+
+TEST(CorridorGeometry, DoorAndTerminalWallDoNotConfirmABend)
+{
+    perception::CorridorGeometry geometry({});
+    std::vector<perception::Point> points;
+    add_wall(points, -3.0, 0.0, 0.925);
+    add_wall(points, 1.2, 2.0, 0.925);
+    add_wall(points, -3.0, 2.0, -0.925);
+    add_segment(points, {0.0, 0.925}, {0.0, 2.9});
+    add_segment(points, {1.2, 0.925}, {1.2, 2.9});
+    add_segment(points, {2.0, -0.925}, {2.0, 0.925});
+
+    for(int scan = 0; scan < 4; ++scan) {
+        const auto estimate = geometry.estimate(
+            points, {{0.6, 0.0}, 0.0}, 1.0 + scan * 0.1, perception::Point{0.57, 0.0}
+        );
+        EXPECT_TRUE(estimate.terminal_candidate);
+        ASSERT_EQ(estimate.left_openings.size(), 1U);
+        EXPECT_FALSE(estimate.bend);
+    }
+}
+
+
+TEST(CorridorGeometry, WallPairWithoutRaysThroughTheMouthDoesNotConfirmABend)
+{
+    perception::CorridorGeometry geometry({});
+    const auto points = elbow(1);
+    for(int scan = 0; scan < 4; ++scan) {
+        const auto estimate = geometry.estimate(
+            points, {{-2.0, 0.0}, 0.0}, 1.0 + scan * 0.1, perception::Point{-2.03, 0.0}
+        );
+        EXPECT_TRUE(estimate.terminal_candidate);
+        EXPECT_FALSE(estimate.bend);
     }
 }
 }  // namespace

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace perception
@@ -48,6 +49,12 @@ struct GeometryConfiguration {
     double prediction_distance = 1.5;
 };
 
+struct CorridorBend {
+    Point intersection;  // Intersection of the incoming and outgoing axes in encoder odom.
+    double heading = 0.0;  // Directed outgoing heading in odom, in radians.
+    int direction = 0;  // +1 left, -1 right.
+};
+
 struct CorridorEstimate {
     bool axis_valid = false;
     bool width_valid = false;
@@ -66,6 +73,7 @@ struct CorridorEstimate {
     double left_age = 0.0;
     double right_age = 0.0;
     double confidence = 0.0;
+    std::optional<CorridorBend> bend;  // Present after consistent, distinct scans.
     std::vector<LineSegment> left_segments;
     std::vector<LineSegment> right_segments;
     std::vector<LineSegment> left_openings;
@@ -86,15 +94,18 @@ class CorridorGeometry
     /*
     Interpret one distinct scan. Points retain beam order in encoder odom; NaN
     points separate missing returns. Robot pose uses the same frame and scan time.
-    scan_time is acquisition time in seconds, not receipt time. Repeated times
-    return an invalid estimate; backwards time resets the tracked walls.
+    scan_time is acquisition time in seconds, not receipt time. Bend detection
+    also needs the laser origin in odom to trace free space along measured rays.
+    Repeated times return an invalid estimate; backwards time resets tracking.
     */
     CorridorEstimate estimate(
         const std::vector<Point> & points,
         const Pose2D & robot,
-        double scan_time
+        double scan_time,
+        const std::optional<Point> & scan_origin = std::nullopt
     );
     void reset();
+    void reset_bend();
 
     private:
 
@@ -110,6 +121,11 @@ class CorridorGeometry
         std::vector<LineSegment> right_segments;
         double heading_correction = 0.0;  // Sum of length * signed angular difference.
         double total_support = 0.0;       // Sum of associated segment lengths, in metres.
+    };
+
+    struct BendWall {
+        double forward_at_mouth;
+        double slope;  // Change in incoming forward coordinate per metre into the bend.
     };
 
     WallAssociation associate_walls(
@@ -147,6 +163,25 @@ class CorridorGeometry
         double left,
         double right
     ) const;
+    std::optional<CorridorBend> measure_bend(
+        const std::vector<LineSegment> & segments,
+        const std::vector<Point> & points,
+        const Point & scan_origin,
+        const CorridorEstimate & estimate,
+        int direction
+    ) const;
+    bool bend_passage_is_observed(
+        const std::vector<Point> & points,
+        const Point & scan_origin,
+        const CorridorEstimate & estimate,
+        int direction,
+        const BendWall & inner,
+        const BendWall & outer
+    ) const;
+    std::optional<CorridorBend> confirm_bend(
+        const std::optional<CorridorBend> & measured,
+        double scan_time
+    );
 
     GeometryConfiguration configuration_;
 
@@ -156,5 +191,8 @@ class CorridorGeometry
     double previous_time_ = -1.0;
     WallTrack left_;
     WallTrack right_;
+    std::optional<CorridorBend> previous_bend_;
+    double bend_scan_time_ = 0.0;
+    int bend_scan_count_ = 0;
 };
 }  // namespace perception
