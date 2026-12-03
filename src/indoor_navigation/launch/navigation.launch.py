@@ -22,6 +22,9 @@ def prepare(context: LaunchContext) -> list:
     robot = LaunchConfiguration('robot').perform(context)
     test_map = LaunchConfiguration('test_map').perform(context)
     roam_on_idle = LaunchConfiguration('roam_on_idle').perform(context) == 'true'
+    navigation_timeout = float(LaunchConfiguration('navigation_timeout').perform(context))
+    if not math.isfinite(navigation_timeout) or navigation_timeout <= 0.0:
+        raise ValueError('navigation_timeout must be finite and positive')
 
     parameters = load_navigation_parameters(robot, test_map)
     if LaunchConfiguration('use_protection_footprint').perform(context) == 'true':
@@ -91,7 +94,11 @@ def prepare(context: LaunchContext) -> list:
         package='indoor_navigation',
         executable='navigation_supervisor',
         namespace=robot,
-        parameters=[{'use_sim_time': True, 'roam_on_idle': roam_on_idle}],
+        parameters=[{
+            'use_sim_time': True,
+            'roam_on_idle': roam_on_idle,
+            'navigation_timeout': navigation_timeout,
+        }],
         output='screen',
     )
     parameter_cleanup = RegisterEventHandler(OnShutdown(on_shutdown=[
@@ -180,6 +187,7 @@ def generate_launch_description() -> LaunchDescription:
     arguments = [
         DeclareLaunchArgument('robot', default_value='explorer_1'),
         DeclareLaunchArgument('roam_on_idle', default_value='false'),
+        DeclareLaunchArgument('navigation_timeout', default_value='120.0'),
         DeclareLaunchArgument('test_map', default_value=''),
         DeclareLaunchArgument('enable_room_filter', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('clear_static_footprint', default_value='false',

@@ -22,6 +22,8 @@ constexpr int BEND_MIN_CLEAR_RAYS = 3;
 constexpr int BEND_MIN_SCANS = 3;
 constexpr double BEND_MAX_SCAN_GAP = 0.40;  // Seconds between supporting acquisitions.
 constexpr double BEND_MAX_INTERSECTION_SHIFT = 0.25;  // Metres in encoder odom.
+constexpr double BEND_AXIS_MAX_DISTANCE = 0.35;  // Metres from the axis intersection.
+constexpr double BEND_AXIS_MAX_AGE = 25.0;  // Seconds to align at a previously observed bend.
 
 // Return a signed angle without changing its physical orientation:
 double wrap_angle(double angle)
@@ -80,6 +82,7 @@ void CorridorGeometry::reset()
     left_ = WallTrack{};
     right_ = WallTrack{};
     reset_bend();
+    pending_bend_.reset();
 }
 
 
@@ -115,6 +118,7 @@ CorridorEstimate CorridorGeometry::estimate(
         heading_ = robot.yaw;
         initialized_ = true;
     }
+    adopt_bend_axis(robot, scan_time);
 
     // Extract straight support in beam order and associate it with the two walls:
     const auto segments = extract_segments(points);
@@ -170,7 +174,35 @@ CorridorEstimate CorridorGeometry::estimate(
         }
     }
     result.bend = confirm_bend(measured_bend, scan_time);
+    if(result.bend) {
+        pending_bend_ = result.bend;
+        pending_bend_time_ = scan_time;
+    }
     return result;
+}
+
+
+// Reseed wall association only when the robot aligns near a confirmed intersection:
+void CorridorGeometry::adopt_bend_axis(const Pose2D & robot, double scan_time)
+{
+    if(!pending_bend_) return;
+    if(scan_time - pending_bend_time_ > BEND_AXIS_MAX_AGE) {
+        pending_bend_.reset();
+        return;
+    }
+    const double turn_error = wrap_angle(robot.yaw - pending_bend_->heading);
+    if(distance(robot.position, pending_bend_->intersection) > BEND_AXIS_MAX_DISTANCE ||
+        std::abs(turn_error) > configuration_.max_heading_difference) {
+        return;
+    }
+
+    // Old wall anchors belong to the incoming leg. The next fit uses the observed
+    // outgoing heading as a seed and must measure fresh walls in that direction:
+    heading_ = pending_bend_->heading;
+    left_ = WallTrack{};
+    right_ = WallTrack{};
+    pending_bend_.reset();
+    reset_bend();
 }
 
 

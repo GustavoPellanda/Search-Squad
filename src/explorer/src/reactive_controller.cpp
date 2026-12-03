@@ -9,13 +9,14 @@
 #include <string>
 
 #include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <squad_interfaces/msg/control_lease.hpp>
 #include <squad_interfaces/msg/safety_state.hpp>
 
 /*
-Permanent LiDAR obstacle response. Roaming, straight advances, scans and holds produce
+Permanent LiDAR obstacle response. Roaming, straight travel, scans and holds produce
 commands upstream of protection. No task completion or lifetime timer lives here.
 */
 class ReactiveController : public rclcpp::Node
@@ -36,6 +37,7 @@ class ReactiveController : public rclcpp::Node
     bool update_sector_clearances(const sensor_msgs::msg::LaserScan & scan);
     void lease_callback(squad_interfaces::msg::ControlLease::ConstSharedPtr message);
     void safety_callback(squad_interfaces::msg::SafetyState::ConstSharedPtr message);
+    void retreat_callback(geometry_msgs::msg::TwistStamped::ConstSharedPtr message);
     void control_loop();
     bool scan_is_fresh(double ros_time) const;
     bool forward_is_blocked() const;
@@ -50,6 +52,7 @@ class ReactiveController : public rclcpp::Node
     static constexpr double SIDE_OUTER_ANGLE_RAD = 1.75;
     static constexpr double MIN_FORWARD_SPEED_RATIO = 0.15;
     static constexpr double FUTURE_SCAN_TOLERANCE_SECONDS = 0.05;
+    static constexpr double RETREAT_COMMAND_TIMEOUT = 0.45;  // Room updates at 5 Hz.
     static constexpr std::uint32_t NANOSECONDS_PER_SECOND = 1000000000;
     static constexpr std::chrono::milliseconds CONTROL_PERIOD{50};
 
@@ -67,6 +70,10 @@ class ReactiveController : public rclcpp::Node
     double scan_timeout_ = 0.0;
     double observation_turn_clearance_ = 0.0;
     std::string expected_scan_frame_;
+    std::string base_frame_;
+    geometry_msgs::msg::TwistStamped::ConstSharedPtr retreat_command_;
+    std::chrono::steady_clock::time_point retreat_arrival_{};
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr retreat_subscription_;
 
     // Latest scan, expressed in the robot's laser frame (X forward, Y left):
     double front_clearance_ = 0.0;
@@ -111,7 +118,9 @@ void ReactiveController::read_parameters()
     side_clearance_ = declare_parameter("side_clearance", 0.35);
     scan_timeout_ = declare_parameter("scan_timeout", 0.6);
     observation_turn_clearance_ = declare_parameter("observation_turn_clearance", 0.45);
-    expected_scan_frame_ = std::string(get_namespace()).substr(1) + "/base_scan";
+    const std::string robot = std::string(get_namespace()).substr(1);
+    expected_scan_frame_ = robot + "/base_scan";
+    base_frame_ = robot + "/base_footprint";
 }
 
 
@@ -152,6 +161,12 @@ void ReactiveController::initialize_communication()
         "control_lease", 1,
         std::bind(&ReactiveController::lease_callback, this, std::placeholders::_1)
     );
+    if(managed_) {
+        retreat_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+            "room_retreat", 1,
+            std::bind(&ReactiveController::retreat_callback, this, std::placeholders::_1)
+        );
+    }
     safety_subscription_ = create_subscription<squad_interfaces::msg::SafetyState>(
         "safety_state", rclcpp::QoS(1).reliable().transient_local(),
         std::bind(&ReactiveController::safety_callback, this, std::placeholders::_1));
@@ -256,16 +271,35 @@ void ReactiveController::lease_callback(
     const double age = (now() - rclcpp::Time(message->header.stamp)).seconds();
     const bool known_mode = message->reactive_mode == "hold" ||
         message->reactive_mode == "roam" || message->reactive_mode == "scan" ||
-        message->reactive_mode == "advance";
+        message->reactive_mode == "advance" || message->reactive_mode == "retreat";
     if(age < -0.05 || age > 0.35 || !known_mode) {
         reactive_mode_ = "hold";
         return;
     }
     const std::string next_mode = message->source == "reactive" ?
         message->reactive_mode : "hold";
-    if(next_mode != reactive_mode_) motion_state_ = MotionState::FORWARD;
+    if(next_mode != reactive_mode_) {
+        motion_state_ = MotionState::FORWARD;
+        retreat_command_.reset();
+    }
     reactive_mode_ = next_mode;
     lease_arrival_ = std::chrono::steady_clock::now();
+}
+
+
+// Retain only current planar reverse requests for the active room lease:
+void ReactiveController::retreat_callback(geometry_msgs::msg::TwistStamped::ConstSharedPtr message)
+{
+    const auto & stamp = message->header.stamp;
+    if(reactive_mode_ != "retreat" || message->header.frame_id != base_frame_ ||
+        stamp.sec < 0 || stamp.nanosec >= NANOSECONDS_PER_SECOND ||
+        !std::isfinite(message->twist.linear.x) || message->twist.linear.x > 0.0 ||
+        !std::isfinite(message->twist.angular.z)) {
+        retreat_command_.reset();
+        return;
+    }
+    retreat_command_ = message;
+    retreat_arrival_ = std::chrono::steady_clock::now();
 }
 
 
@@ -301,6 +335,22 @@ void ReactiveController::control_loop()
         // Report the selected maneuver once. RoomExplorer reports lack of progress
         // at its deadline, independently of short braking-envelope interventions:
         report_state("ROOM_ADVANCE_REQUESTED");
+    }
+    else if(managed_ && reactive_mode_ == "retreat") {
+        // Expire steering independently of the lease. The command gate checks
+        // rear and rotational clearance once the fresh request is selected:
+        if(retreat_command_) {
+            const double age = (now() - rclcpp::Time(retreat_command_->header.stamp)).seconds();
+            const double receipt_age = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - retreat_arrival_
+            ).count();
+            if(age >= -0.05 && age < RETREAT_COMMAND_TIMEOUT &&
+                receipt_age < RETREAT_COMMAND_TIMEOUT) {
+                command.linear.x = retreat_command_->twist.linear.x;
+                command.angular.z = retreat_command_->twist.angular.z;
+            }
+        }
+        report_state("ROOM_RETREAT_REQUESTED");
     }
     else if(managed_ && reactive_mode_ == "scan") {
         // A 360-degree LiDAR can observe while stopped in a confined passage.

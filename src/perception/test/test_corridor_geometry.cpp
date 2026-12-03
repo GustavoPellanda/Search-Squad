@@ -219,6 +219,33 @@ TEST(CorridorGeometry, ConfirmsEitherBendDirectionFromDistinctScans)
 }
 
 
+TEST(CorridorGeometry, ReacquiresTheNewAxisOnlyNearTheConfirmedBend)
+{
+    for(int direction : {1, -1}) {
+        perception::CorridorGeometry geometry({});
+        const auto points = elbow(direction);
+        const perception::Pose2D approach{{0.7, 0.0}, 0.0};
+        const perception::Point laser{0.67, 0.0};
+        geometry.estimate(points, approach, 1.0, laser);
+        geometry.estimate(points, approach, 1.1, laser);
+        ASSERT_TRUE(geometry.estimate(points, approach, 1.2, laser).bend);
+
+        const double outgoing_yaw = direction * std::acos(-1.0) / 2.0;
+        const auto away = geometry.estimate(points, {{0.2, 0.0}, outgoing_yaw}, 1.3);
+        EXPECT_NEAR(away.heading, 0.0, 0.01);
+        const auto rotating = geometry.estimate(points, {{0.875, 0.0}, outgoing_yaw / 2}, 1.4);
+        EXPECT_NEAR(rotating.heading, 0.0, 0.01);
+
+        const auto aligned = geometry.estimate(points, {{0.875, 0.0}, outgoing_yaw}, 1.5);
+        ASSERT_TRUE(aligned.axis_valid);
+        EXPECT_TRUE(aligned.left_measured && aligned.right_measured);
+        EXPECT_NEAR(aligned.heading, outgoing_yaw, 0.01);
+        EXPECT_NEAR(aligned.width, 1.75, 0.01);
+        EXPECT_FALSE(aligned.bend);
+    }
+}
+
+
 TEST(CorridorGeometry, DoorAndTerminalWallDoNotConfirmABend)
 {
     perception::CorridorGeometry geometry({});

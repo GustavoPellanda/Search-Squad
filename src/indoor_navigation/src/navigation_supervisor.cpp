@@ -302,9 +302,9 @@ void NavigationSupervisor::control_request(
         if(!task_owned_) return;
         select_source("reactive", "scan");
     }
-    else if(request->mode == "advance") {
+    else if(request->mode == "advance" || request->mode == "retreat") {
         if(!room_owned_) return;
-        select_source("reactive", "advance");
+        select_source("reactive", request->mode);
     }
     else if(request->mode == "roam") {
         if(room_owned_) {
@@ -316,7 +316,7 @@ void NavigationSupervisor::control_request(
         select_source("reactive", "roam");
     }
     else {
-        response->message = "Expected task, release, hold, scan, advance or roam";
+        response->message = "Expected task, release, hold, scan, advance, retreat or roam";
         return;
     }
     response->accepted = true;
@@ -441,9 +441,16 @@ void NavigationSupervisor::control_loop()
             transition(Stage::SENDING);
         }
     }
-    if(stage_ == Stage::ACTIVE && (!localization_ready() ||
-        std::chrono::duration<double>(wall - goal_time_).count() > navigation_timeout_)) {
-        cancel_requested_ = true;
+    if(stage_ == Stage::ACTIVE && !cancel_requested_) {
+        const double goal_age = std::chrono::duration<double>(wall - goal_time_).count();
+        if(!localization_ready()) {
+            cancel_requested_ = true;
+            RCLCPP_WARN(get_logger(), "Canceling navigation because localization is unavailable");
+        }
+        else if(goal_age > navigation_timeout_) {
+            cancel_requested_ = true;
+            RCLCPP_WARN(get_logger(), "Canceling navigation after %.1f s", navigation_timeout_);
+        }
     }
     if(stage_ == Stage::ACTIVE && !cancel_requested_) {
         if(backend_pose_fresh()) select_source("nav");

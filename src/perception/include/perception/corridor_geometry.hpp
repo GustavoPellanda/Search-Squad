@@ -182,6 +182,7 @@ class CorridorGeometry
         const std::optional<CorridorBend> & measured,
         double scan_time
     );
+    void adopt_bend_axis(const Pose2D & robot, double scan_time);
 
     GeometryConfiguration configuration_;
 
@@ -194,5 +195,7 @@ class CorridorGeometry
     std::optional<CorridorBend> previous_bend_;
     double bend_scan_time_ = 0.0;
     int bend_scan_count_ = 0;
+    std::optional<CorridorBend> pending_bend_;
+    double pending_bend_time_ = 0.0;
 };
 }  // namespace perception

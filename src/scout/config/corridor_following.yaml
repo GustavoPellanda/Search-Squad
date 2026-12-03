@@ -23,6 +23,10 @@
     terminal_min_observations: 5
     linear_acceleration: 0.10
     angular_acceleration: 0.80
+    # Position at a confirmed bend, then turn in place. Timeout covers both stages.
+    bend_approach_speed: 0.08
+    bend_turn_speed: 0.35
+    bend_timeout: 25.0
     # Only fuzzy_steering reads these 25 constant Sugeno consequents.
     # Rows = lateral error, columns = heading error, both NB NS ZE PS PB.
     # Positive consequents turn left; errors positive to the left turn right.

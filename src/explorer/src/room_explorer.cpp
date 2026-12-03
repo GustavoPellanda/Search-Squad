@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -7,6 +8,7 @@
 #include <vector>
 
 #include <explorer/room_geometry.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <nav2_msgs/action/compute_path_to_pose.hpp>
 #include <nav2_msgs/msg/costmap_filter_info.hpp>
@@ -50,7 +52,12 @@ class RoomExplorer : public rclcpp::Node
     static constexpr double BRIEF_ADVANCE_SECONDS = 8.0;
     static constexpr double BRIEF_MIN_PROGRESS = 0.12;
     static constexpr double BRIEF_HEADING_LIMIT = 0.65;
-    static constexpr double BRIEF_EXIT_SECONDS = 16.0;
+    // The entire retreat includes the excursion, the doorway and the corridor margin:
+    static constexpr double BRIEF_EXIT_SECONDS = 30.0;
+    static constexpr double RETREAT_SPEED = 0.10;  // Metres per second.
+    static constexpr double RETREAT_TURN_SPEED = 0.35;  // Radians per second.
+    static constexpr double RETREAT_LOOKAHEAD = 0.50;  // Metres along the door normal.
+    static constexpr double RETREAT_HEADING_TOLERANCE = 0.28;  // Radians before translating.
 
     rclcpp_action::GoalResponse receive_task(
         const rclcpp_action::GoalUUID &, std::shared_ptr<const Task::Goal> goal
@@ -69,10 +76,16 @@ class RoomExplorer : public rclcpp::Node
     void control_loop();
     void start_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
     bool anchor_brief_doorway(const rclcpp::Time & stamp);
-    bool read_brief_odometry(const rclcpp::Time & stamp, double & depth, double & heading);
+    bool read_brief_odometry(
+        const rclcpp::Time & stamp,
+        double & depth,
+        double & lateral,
+        double & heading
+    );
     void advance_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
     void observe_brief_visit(const geometry_msgs::msg::PoseStamped & pose);
     void cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose);
+    void publish_retreat(double linear, double angular);
     void start_observation();
     void check_path(const geometry_msgs::msg::PoseStamped & pose);
     void path_result(const rclcpp_action::ClientGoalHandle<Plan>::WrappedResult & result,
@@ -94,6 +107,7 @@ class RoomExplorer : public rclcpp::Node
     geometry_msgs::msg::PoseStamped exit_facing_pose(
         const geometry_msgs::msg::PoseStamped & pose) const;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_publisher_;
+    rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr retreat_publisher_;
     std::string robot_;
     Stage stage_ = Stage::IDLE;
     std::shared_ptr<TaskHandle> task_;
@@ -177,6 +191,9 @@ RoomExplorer::RoomExplorer()
     observation_tree_ = declare_parameter("observation_behavior_tree", "");
     validate_parameters();
     heartbeat_publisher_ = create_publisher<std_msgs::msg::Empty>("task_heartbeat", 1);
+    if(brief_visit_) {
+        retreat_publisher_ = create_publisher<geometry_msgs::msg::TwistStamped>("room_retreat", 1);
+    }
     mode_client_ = create_client<squad_interfaces::srv::SetControl>("set_control");
     planner_client_ = rclcpp_action::create_client<Plan>(this, "nav2/compute_path_to_pose");
     nav_client_ = rclcpp_action::create_client<Navigate>(this, "navigate_to_pose");
@@ -513,7 +530,7 @@ bool RoomExplorer::anchor_brief_doorway(const rclcpp::Time & stamp)
 
 // Project the encoder pose onto the doorway as measured at entry, at the map pose's time:
 bool RoomExplorer::read_brief_odometry(
-    const rclcpp::Time & stamp, double & depth, double & heading
+    const rclcpp::Time & stamp, double & depth, double & lateral, double & heading
 )
 {
     try {
@@ -524,11 +541,13 @@ bool RoomExplorer::read_brief_odometry(
         const auto & rotation = transform.transform.rotation;
         const double dx = position.x - brief_door_in_odom_.x;
         const double dy = position.y - brief_door_in_odom_.y;
-        depth = dx * std::cos(brief_inward_yaw_in_odom_) +
-            dy * std::sin(brief_inward_yaw_in_odom_);
+        const double cosine = std::cos(brief_inward_yaw_in_odom_);
+        const double sine = std::sin(brief_inward_yaw_in_odom_);
+        depth = dx * cosine + dy * sine;
+        lateral = -dx * sine + dy * cosine;
         const double yaw = 2.0 * std::atan2(rotation.z, rotation.w);
-        heading = std::cos(yaw - brief_inward_yaw_in_odom_);
-        return std::isfinite(depth) && std::isfinite(heading);
+        heading = yaw - brief_inward_yaw_in_odom_;
+        return std::isfinite(depth) && std::isfinite(lateral) && std::isfinite(heading);
     }
     catch(const tf2::TransformException &) {
         return false;
@@ -569,7 +588,7 @@ void RoomExplorer::advance_brief_visit(const geometry_msgs::msg::PoseStamped & p
 }
 
 
-// Change the lease to a scan at the new pose, then hand back to Nav2 for exit:
+// Observe with the 360-degree LiDAR while holding the heading for the reverse path:
 void RoomExplorer::observe_brief_visit(const geometry_msgs::msg::PoseStamped & pose)
 {
     if(doorway_depth(pose.pose.position) < clearance_) {
@@ -577,7 +596,7 @@ void RoomExplorer::observe_brief_visit(const geometry_msgs::msg::PoseStamped & p
         return;
     }
     if(observation_start_ < 0.0) {
-        if(mode_ready("scan")) observation_start_ = now().seconds();
+        if(mode_ready("hold")) observation_start_ = now().seconds();
     }
     else if(now().seconds() - observation_start_ >= observation_seconds_) {
         begin_return(reason_);
@@ -585,13 +604,16 @@ void RoomExplorer::observe_brief_visit(const geometry_msgs::msg::PoseStamped & p
 }
 
 
-// Cross the traversed doorway from the outward-facing Nav2 pose using live protection:
+// Retrace the straight visit under the managed reactive lease and LiDAR protection:
 void RoomExplorer::cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose)
 {
     const double depth = doorway_depth(pose.pose.position);
     double odometry_depth = 0.0;
+    double odometry_lateral = 0.0;
     double odometry_heading = 0.0;
-    if(!read_brief_odometry(rclcpp::Time(pose.header.stamp), odometry_depth, odometry_heading)) {
+    if(!read_brief_odometry(
+        rclcpp::Time(pose.header.stamp), odometry_depth, odometry_lateral, odometry_heading
+    )) {
         fault("EXIT_ODOMETRY_UNAVAILABLE");
         return;
     }
@@ -602,37 +624,55 @@ void RoomExplorer::cross_brief_exit(const geometry_msgs::msg::PoseStamped & pose
         return;
     }
     const double outside_goal = doorway_depth(assignment_.approach.pose.position);
-    if(depth <= outside_goal) {
+    // Stop at the odometry target rather than chasing a shifted map pose into
+    // traffic. Both frames must still place the body beyond the clearance margin:
+    if(odometry_depth <= outside_goal) {
+        publish_retreat(0.0, 0.0);
         if(mode_ready("hold")) {
             finish_task(depth < -passage_clearance_ && odometry_depth < -passage_clearance_);
         }
         return;
     }
 
-    const auto & heading = pose.pose.orientation;
-    const double yaw = 2.0 * std::atan2(heading.z, heading.w);
-    const double inward_yaw = doorway_yaw();
-    const double heading_projection = std::cos(yaw - inward_yaw);
-    // Reject diagonal or inward travel. While in the throat, the lateral
-    // projection must also keep the guarded footprint between the jambs:
-    const auto & threshold = assignment_.threshold.pose.position;
-    const double dx = pose.pose.position.x - threshold.x;
-    const double dy = pose.pose.position.y - threshold.y;
-    const double lateral = -std::sin(inward_yaw) * dx + std::cos(inward_yaw) * dy;
-    const bool outside_jamb_margin = std::abs(depth) <= clearance_ &&
-        std::abs(lateral) > assignment_.doorway_width / 2.0 - clearance_;
-    const double outward_limit = -std::cos(BRIEF_HEADING_LIMIT);
-    if(heading_projection > outward_limit || odometry_heading > outward_limit ||
-        outside_jamb_margin) {
+    // Keep the footprint inside the usable opening while crossing the wall plane:
+    const double jamb_margin = assignment_.doorway_width / 2.0 - clearance_;
+    const bool outside_jamb_margin = std::abs(odometry_depth) <= clearance_ &&
+        std::abs(odometry_lateral) > jamb_margin;
+    if(std::cos(odometry_heading) < std::cos(BRIEF_HEADING_LIMIT) || outside_jamb_margin) {
         fault("EXIT_ALIGNMENT_LOST");
         return;
     }
-    if(observation_start_ < 0.0) {
-        if(mode_ready("advance")) observation_start_ = now().seconds();
-    }
-    else if(now().seconds() - observation_start_ >= BRIEF_EXIT_SECONDS) {
+    if(!mode_ready("retreat")) return;
+    if(observation_start_ < 0.0) observation_start_ = now().seconds();
+    if(now().seconds() - observation_start_ >= BRIEF_EXIT_SECONDS) {
         fault("EXIT_TIMEOUT");
+        return;
     }
+
+    // Face away from a point on the door centerline, then back toward it.
+    // Limit the correction to keep the body near the doorway's normal:
+    const double target_heading = std::clamp(
+        std::atan2(odometry_lateral, RETREAT_LOOKAHEAD),
+        -BRIEF_HEADING_LIMIT / 2.0, BRIEF_HEADING_LIMIT / 2.0
+    );
+    const double difference = target_heading - odometry_heading;
+    const double error = std::atan2(std::sin(difference), std::cos(difference));
+    const double angular = std::clamp(1.5 * error, -RETREAT_TURN_SPEED, RETREAT_TURN_SPEED);
+    const double linear = std::abs(error) <= RETREAT_HEADING_TOLERANCE ?
+        -RETREAT_SPEED * std::cos(error) : 0.0;
+    publish_retreat(linear, angular);
+}
+
+
+// Send the body-frame request to the leased reactive node upstream of protection:
+void RoomExplorer::publish_retreat(double linear, double angular)
+{
+    geometry_msgs::msg::TwistStamped command;
+    command.header.stamp = now();
+    command.header.frame_id = robot_ + "/base_footprint";
+    command.twist.linear.x = linear;
+    command.twist.angular.z = angular;
+    retreat_publisher_->publish(command);
 }
 
 
@@ -919,18 +959,18 @@ void RoomExplorer::control_loop()
         else start_observation();
     }
     else if(stage_ == Stage::RETURN && !nav_pending_ && !nav_handle_) {
-        if(nav_done_) {
+        if(brief_visit_ && entered_) {
+            if(mode_ready("hold")) {
+                observation_start_ = -1.0;
+                transition(Stage::BRIEF_EXIT, "Retracing the visit through the doorway in reverse");
+            }
+        }
+        else if(nav_done_) {
             if(!nav_success_) fault("RETURN_FAILED");
             else if(mode_ready("hold")) {
-                if(brief_visit_) {
-                    observation_start_ = -1.0;
-                    transition(Stage::BRIEF_EXIT, "Crossing the doorway under LiDAR control");
-                }
-                else {
-                    mask_active_ = false;
-                    publish_mask();
-                    navigate(exit_facing_pose(assignment_.approach), Stage::EXIT);
-                }
+                mask_active_ = false;
+                publish_mask();
+                navigate(exit_facing_pose(assignment_.approach), Stage::EXIT);
             }
         }
         else if(mode_ready("hold")) {

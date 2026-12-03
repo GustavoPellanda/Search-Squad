@@ -188,6 +188,8 @@ def create_entrance_dispatch_actions() -> list:
             'navigation.launch.py',
             robot=robot,
             roam_on_idle='false',
+            # Full-length approaches can cross the bend at the protected drive speed.
+            navigation_timeout='210.0',
             enable_room_filter='false',
             clear_static_footprint='true',
             prefer_live_observations='true',
