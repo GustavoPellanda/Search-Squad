@@ -1,29 +1,3 @@
-# Lembretes:
-
-- Lembrar de escrever sobre a organização das tasks com IDs.
-
-# System overview:
-
-Every robot in the squad has a basic collision protection system to prevent it from crashing into walls or obstacles. Using its LiDAR, each robot can slow down or stop if an object is too close in its path. {Package: Lidar Safety}
-
-The mission starts with the Scout. This robot navigates through an unknown environment using a fuzzy control system. The Scout perceives the environment through its LiDAR. A perception node fits straight lines to groups of LiDAR points and interprets those lines as possible walls. Two roughly parallel walls within the expected width define the corridor and its centerline. {Package: Perception}
-
-The fuzzy control system uses the detected walls to guide the Scout through the corridor. It checks how far the robot is from the centerline and whether it points in the same direction as the corridor. Based on these two errors, it tells the Scout how fast to turn left or right.
-
-The Scout can also detect a wall in front of it. The perception node looks for wall segments ahead that run across most of the corridor. When it finds them, it checks whether the corridor continues to one side. It looks for walls that form a new stretch of corridor and uses repeated LiDAR scans to check that the passage between them is clear. If it confirms a bend, the Scout moves to the point where the two centerlines meet, stops, rotates in place and continues once it detects the walls of the new corridor. If it reaches its stopping distance without finding a bend, it stops and checks whether the wall ahead is still visible before confirming the end of the corridor.
-
-Besides following the corridor and steering through bends, the Scout can detect entrances to rooms. A gap between measured wall segments is a candidate. The entrance detector confirms it when LiDAR rays pass through the gap and the Scout observes it from different positions. It then transforms the center of the entrance into map coordinates and publishes it as an (x, y) position. The entrances appear as markers over the shared map of the corridor. {Package: Scout}
-
-The dispatcher uses the entrance positions marked on the map to assign destinations to the Explorers. It keeps the entrances in the order in which the Scout finds them. When an Explorer is ready, the dispatcher reserves the next available entrance for it, so the other Explorer can take a different room. It sends a goal in front of the door and then another just inside it. Nav2 plans the route to each goal, and the robot's velocity commands pass through the safety system before they reach the wheels. {Package: Dispatcher}
-
-Once inside, the Explorer moves a little farther into the room, holds its position to collect LiDAR readings and reverses out through the same door. When it confirms that it has returned to the corridor and left the doorway clear, the dispatcher can send it to another room. {Package: Explorer}
-
-Each robot builds its own map from its LiDAR readings, and the application combines these maps into a shared map. {Package: Shared Mapping}
-
-The mission finishes once the Scout reaches the end of the corridor and the Explorers have visited all the expected rooms and cleared their doorways. At that point, if the graphical view is enabled, the application shows each robot's map alongside the shared map. {Package: Mission}
-
-
-
 # Lidar Safety package:
 
 ### safety_evaluator library:
@@ -206,3 +180,96 @@ This node receives the robot's requested linear and angular velocities and check
 - Publishes `cmd_vel_guard_input` (`geometry_msgs/msg/Twist`) with the velocity allowed by the gate. This is the input to the Collision Monitor.
 - Publishes `safety_state` (`squad_interfaces/msg/SafetyState`) with the decision, its reason and the requested and allowed velocities.
 - Publishes safety events on `/fleet/events` (`squad_interfaces/msg/RobotEvent`).
+
+# Indoor Navigation package
+
+`navigation.launch.py` starts a separate Nav2 stack for each Explorer under `/<explorer>/nav2`. Both stacks read the shared `/map`. Each stack builds its own costmaps using that map and its robot's LiDAR. The planner finds a path to the goal. The controller follows it and publishes `/<explorer>/cmd_vel_nav`, which goes to the command gate.
+
+### navigation_supervisor node
+
+The dispatcher sends a goal in `map` to `/<explorer>/navigate_to_pose` (`nav2_msgs/action/NavigateToPose`). The supervisor checks that the robot is localized and that Nav2 can accept the goal. It selects `hold` and waits for odometry to confirm that the robot has stopped before forwarding the goal to `/<explorer>/nav2/navigate_to_pose`. It authorizes the Nav2 velocity source once the goal is active and Nav2 provides recent pose feedback. It forwards progress and the final result to the caller.
+
+The supervisor publishes `/<explorer>/control_lease` so the command gate knows which source can move the robot. The room explorer requests control modes through `/<explorer>/set_control` and sends a heartbeat while it owns the task. Between assignments, the supervisor keeps the Explorer stopped and reports `WAITING_FOR_TASK` on `/fleet/events` when it is ready.
+
+### live_obstacle_layer plugin
+
+This plugin reads the robot's `scan` topic for the Nav2 costmaps. It keeps one pending scan while it waits for TF at the scan timestamp. Once those transforms are available, it passes the scan to Nav2's obstacle layer, which marks detected obstacles and clears cells along free rays. Old scans are discarded.
+
+# Explorer package
+
+### room_explorer node
+
+- Receives `/<explorer>/explore_room` (`squad_interfaces/action/ExploreRoom`) with the task ID, the doorway pose and width, and the approach and entry poses.
+- Subscribes to `/map`, `/<explorer>/scan` and `/<explorer>/control_lease`. It uses TF to check where the robot is relative to the doorway.
+
+In the default mission, the dispatcher sends the task after Nav2 reaches the entry pose. The node checks that the robot is inside the door and close to that pose, then records the doorway in the robot's encoder odometry frame. It asks the navigation supervisor for the control modes it needs during the visit.
+
+1. **Advance.** The reactive controller requests straight motion into the room. The advance ends after 0.50 m of inward progress, 8 seconds of advancing, or when the heading no longer points far enough into the room.
+2. **Observe.** The robot holds its heading and stays still for 18 seconds by default. Its 360-degree LiDAR keeps sending scans to the mapping system during this time.
+3. **Exit.** The node publishes reverse steering requests on `/<explorer>/room_retreat` to guide the robot back through the doorway. It checks the robot's position against the doorway in both `map` and encoder odometry. The passage is clear when both estimates place the robot far enough into the corridor.
+
+After the supervisor acknowledges the release, the action reports `returned` and `passage_clear` to the dispatcher. The short visit reports mapping as `PARTIAL` even when the return succeeds. The separate `mode:=room` profile uses `RoomGeometry` to find frontiers, the edges between known free space and unknown cells, and chooses observation goals to reveal more of the room.
+
+### reactive_controller node
+
+The controller uses the robot's LiDAR to measure clearance in front, to the left and to the right. During reactive roaming, it slows as the distance in front decreases. When the way ahead is blocked, it turns toward the side with more clearance and keeps that choice until the front is clear. During a brief room visit, the supervisor instead selects straight advance, hold or retreat. The controller checks that the scan and, in managed mode, the control lease are recent before requesting motion.
+
+- Publishes `/<explorer>/cmd_vel_reactive` (`geometry_msgs/msg/Twist`). The command gate and Collision Monitor still check this velocity before it reaches the wheels.
+
+# Shared Mapping package
+
+`parallel_slam.launch.py` starts one SLAM Toolbox instance for each robot. Each instance uses the robot's encoder TF and filtered LiDAR scans to estimate its pose and build a grid on `/<robot>/local_map`. The Scout's SLAM frame is `map`. The Explorers use `explorer_1/slam_map` and `explorer_2/slam_map`.
+
+### slam_frontend node
+
+At startup, the node requests a measured pose for each robot from Gazebo and matches it to encoder TF at the same time. When the local SLAM frames become available, it uses those initial poses to place both Explorer maps in the Scout's `map` frame. After that alignment, each SLAM instance updates its own trajectory independently.
+
+The node reads `/<robot>/scan` and uses the initial poses and encoder TF to estimate where the other robots are at the time of each scan. It masks returns near those robots before publishing `/<robot>/scan_mapping`, so their bodies are less likely to appear as walls on the map. The navigation and safety nodes still read the original scans.
+
+### map_fusion node
+
+The node subscribes to all three `local_map` topics (`nav_msgs/msg/OccupancyGrid`). It takes the latest valid, recent grid from each robot and projects its known cells into a common grid in `map`. If two grids cover the same cell, the higher occupancy value wins. A cell stays unknown until at least one grid provides a value for it. The node uses the latest grids to compose each update, so an older version of a robot's map is replaced as that robot's SLAM refines it.
+
+- Publishes the fused grid on `/map` for navigation and visualization.
+- Publishes the status of each robot's contribution on `/mapping/contributions`.
+
+# Mission package
+
+`fleet.launch.py` is the main entry point used by `run_mission.sh`. It reads `fleet.yaml` for the spawn poses, starts Gazebo and gives each robot its own protection chain. In the default profile it also starts the Scout's corridor nodes, parallel SLAM and map fusion, supervised navigation and room visits for both Explorers, and the dispatcher.
+
+### mission_logger node
+
+The logger reads `/fleet/events` and warnings from `/rosout`. It writes robot activity, task IDs and results to the launch output and to `/tmp/search_squad_mission/events.log` by default. It groups repeated safety reports so changes such as an assignment, entry or exit are easier to follow. The optional log terminal follows the same file.
+
+### mission_map_viewer node
+
+When entrance dispatch is enabled and Gazebo's graphical client or RViz is requested, this node subscribes to the three local grids and the fused `/map`. It waits for the dispatcher's `MISSION_FINISHED` on `/fleet/mission_result`. After a short delay for map updates, and once all four grids and their transforms are available, it opens a window showing the maps side by side in the same reference frame.
+
+# Mapping package
+
+This package provides the assisted mapping profile. In that profile, Gazebo supplies the robot poses used for mapping. The occupancy grid itself is built from LiDAR readings.
+
+### sim_pose_adapter node
+
+The adapter repeatedly requests each robot's measured pose from `/simulation/get_entity_state`. It matches the pose with encoder TF at the same timestamp and broadcasts the transform from `map` to `<robot>/odom`. The drive plugin provides the transform from each robot's `odom` frame to its base.
+
+### occupancy_mapper node
+
+The mapper subscribes to the three robots' `scan` topics. It transforms each beam into `map` at the time of the scan. Cells along the beam accumulate evidence of free space, and the endpoint accumulates evidence of occupancy when the beam hits an object. A beam that hits another robot is traced only up to a point short of its body, keeping the robot out of the occupancy grid. The node publishes the resulting occupancy grid on `/map` and the transformed scan hits on `/mapping/scan_points`.
+
+# Simulation package
+
+`world.launch.py` loads `four_rooms.world` in Gazebo Classic. `robot.launch.py` spawns a TurtleBot3 Burger with its own robot name, position and orientation. The same model is used for `scout`, `explorer_1` and `explorer_2`. Each instance has its own `/<robot>/scan` topic and sensor frames.
+
+### timed_diff_drive plugin
+
+The plugin subscribes to `/<robot>/cmd_vel`, the final velocity from the Collision Monitor. It converts the linear and angular commands into left and right wheel speeds. If the command expires, the plugin stops the wheels. It integrates the measured wheel rotations to estimate the robot's position and orientation in its own `odom` frame, then publishes `/<robot>/odom`, the odom-to-base transform and the wheel joint states.
+
+# Squad Interfaces package
+
+This package defines the ROS 2 data types used to communicate between the nodes. Its definitions are in `src/squad_interfaces/msg/`, `srv/` and `action/`.
+
+- `CorridorObservation` carries the geometry measured by Perception. `FuzzySteering` carries the calculated turn rate and the observation it used.
+- `Entrance` describes one door, and `EntranceArray` carries the list of confirmed entrances from the Scout to the dispatcher.
+- `ControlLease` identifies the allowed velocity source and reactive mode. `SafetyState` reports the gate's decision. `RobotEvent` carries activity and task results used by the dispatcher and mission logger.
+- `SetControl` is the service used to request a control mode from the navigation supervisor. `ExploreRoom` is the action used to send a doorway assignment, track the visit and receive the mapping and exit results.
