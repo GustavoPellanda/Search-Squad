@@ -104,6 +104,7 @@ class EntranceDispatcher : public rclcpp::Node
     void visit_response(std::size_t index, std::uint64_t visit, const VisitHandle::SharedPtr & goal);
     void visit_result(std::size_t index, std::uint64_t visit,
         const VisitHandle::WrappedResult & result);
+    void publish_mission_result();
     void fail_assignment(Assignment & assignment, const std::string & phase,
         const std::string & detail, const Explore::Result * result = nullptr);
     void report(const Assignment & assignment, const std::string & phase,
@@ -113,6 +114,9 @@ class EntranceDispatcher : public rclcpp::Node
     double approach_distance_ = 0.0;  // Metres before the threshold in the corridor.
     double entry_lateral_search_ = 0.0;
     double entry_jamb_margin_ = 0.0;
+    std::size_t expected_rooms_ = 0;
+    bool scout_finished_ = false;
+    bool mission_result_published_ = false;
     std::vector<Assignment> assignments_;
     std::vector<Room> rooms_;
     std::uint64_t next_visit_number_ = 0;
@@ -120,6 +124,7 @@ class EntranceDispatcher : public rclcpp::Node
     tf2_ros::TransformListener transform_listener_;
     rclcpp::Subscription<squad_interfaces::msg::EntranceArray>::SharedPtr entrance_subscription_;
     rclcpp::Publisher<squad_interfaces::msg::RobotEvent>::SharedPtr event_publisher_;
+    rclcpp::Publisher<squad_interfaces::msg::RobotEvent>::SharedPtr mission_result_publisher_;
     rclcpp::Subscription<squad_interfaces::msg::RobotEvent>::SharedPtr event_subscription_;
     rclcpp::TimerBase::SharedPtr timer_;
 };
@@ -148,6 +153,9 @@ void EntranceDispatcher::read_parameters()
     approach_distance_ = declare_parameter("approach_distance", 0.55);
     entry_lateral_search_ = declare_parameter("entry_lateral_search", 0.30);
     entry_jamb_margin_ = declare_parameter("entry_jamb_margin", 0.30);
+    const auto expected_rooms = declare_parameter("expected_rooms", 0);
+    if(expected_rooms < 0) throw std::invalid_argument("expected_rooms cannot be negative");
+    expected_rooms_ = static_cast<std::size_t>(expected_rooms);
     if(robots.empty()) throw std::invalid_argument("Expected at least one explorer namespace");
     if(!std::isfinite(entry_distance_) || entry_distance_ <= 0.0) {
         throw std::invalid_argument("entry_distance must be finite and positive");
@@ -183,6 +191,12 @@ void EntranceDispatcher::initialize_communication()
         std::bind(&EntranceDispatcher::entrances_callback, this, std::placeholders::_1)
     );
     event_publisher_ = create_publisher<squad_interfaces::msg::RobotEvent>("events", 20);
+    if(expected_rooms_ > 0) {
+        // Retain the single result so a visualization client can also join later.
+        mission_result_publisher_ = create_publisher<squad_interfaces::msg::RobotEvent>(
+            "mission_result", rclcpp::QoS(1).reliable().transient_local()
+        );
+    }
     event_subscription_ = create_subscription<squad_interfaces::msg::RobotEvent>(
         "events", 20,
         std::bind(&EntranceDispatcher::navigation_event_callback, this, std::placeholders::_1)
@@ -232,11 +246,18 @@ void EntranceDispatcher::entrances_callback(
 }
 
 
-// The public supervisor reports idle only after its stopping/handover stage finishes:
+// Store the Scout's confirmed end and the explorers' public handover state:
 void EntranceDispatcher::navigation_event_callback(
     squad_interfaces::msg::RobotEvent::ConstSharedPtr message
 )
 {
+    if(message->robot == "scout" && message->phase == "FINISHED") {
+        scout_finished_ = true;
+        publish_mission_result();
+        return;
+    }
+
+    // The public supervisor reports idle only after it finishes stopping.
     for(auto & assignment : assignments_) {
         if(message->robot != assignment.robot) continue;
         if(message->phase == "WAITING_FOR_TASK") assignment.navigator_idle = true;
@@ -582,6 +603,39 @@ void EntranceDispatcher::visit_result(
     report(assignment, "ROOM_VISIT_RETURNED", room.result->reason, &*room.result);
     assignment.room_index.reset();
     assignment.stage = Stage::AVAILABLE;
+    publish_mission_result();
+}
+
+
+// Either the Scout or an Explorer may finish last. Check the same conditions after both.
+void EntranceDispatcher::publish_mission_result()
+{
+    if(!mission_result_publisher_ || mission_result_published_ || !scout_finished_ ||
+        rooms_.size() != expected_rooms_) {
+        return;
+    }
+
+    // VISITED means the action confirmed both return and a clear doorway.
+    // Partial room mapping still counts as a finished physical visit.
+    std::size_t mapped_rooms = 0;
+    for(const auto & room : rooms_) {
+        if(room.state != RoomState::VISITED || !room.result) return;
+        if(room.result->mapping_status == "MAPPED") ++mapped_rooms;
+    }
+
+    squad_interfaces::msg::RobotEvent event;
+    event.header.frame_id = "map";
+    event.header.stamp = now();
+    event.robot = "fleet";
+    event.phase = "MISSION_FINISHED";
+    event.mapping_status = mapped_rooms == expected_rooms_ ? "MAPPED" : "PARTIAL";
+    event.returned = true;
+    event.detail = std::to_string(expected_rooms_) + " visits with confirmed exit | " +
+        std::to_string(mapped_rooms) + " rooms reported as mapped";
+
+    mission_result_published_ = true;
+    mission_result_publisher_->publish(event);
+    event_publisher_->publish(event);
 }
 
 

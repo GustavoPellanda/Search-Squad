@@ -2,6 +2,9 @@ entrance_dispatcher:
   ros__parameters:
     # Eligible explorers; detected entrances are queued independently of robot names.
     robots: [explorer_1, explorer_2]
+    # The four-room world is complete after every expected door is visited and cleared.
+    # Set to zero for a profile with no predefined visit count.
+    expected_rooms: 4
     approach_distance: 0.55
     # Stop just inside the room after crossing its detected threshold.
     entry_distance: 0.40

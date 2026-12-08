@@ -1,0 +1,9 @@
+/**:
+  ros__parameters:
+    brief_visit: true
+    # The 0.25 m clearance fits the 0.40 m entry goal and exceeds the protected footprint.
+    clearance: 0.25
+    passage_clearance: 0.25
+    # Keep the heading fixed during LiDAR acquisition so the Explorer can reverse out.
+    observation_seconds: 18.0
+    exploration_timeout: 30.0

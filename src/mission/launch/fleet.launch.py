@@ -131,6 +131,15 @@ def compose(context: LaunchContext) -> list:
         ))
 
     actions.extend(create_logging_actions(log_file, terminal_enabled))
+    if dispatch_entrances and (gui == 'true' or rviz_enabled):
+        # Subscribe at startup; the window opens only after the dispatcher confirms completion.
+        actions.append(Node(
+            package='mission',
+            executable='mission_map_viewer',
+            parameters=[{'use_sim_time': True}],
+            remappings=[('mission_result', '/fleet/mission_result')],
+            output='screen',
+        ))
     if rviz_enabled:
         actions.append(create_rviz_node(robot, mission_share, mode, mapping_backend))
     if task_file:
@@ -205,7 +214,11 @@ def create_entrance_dispatch_actions() -> list:
         parameters=[os.path.join(
             get_package_share_directory('dispatcher'), 'config', 'entrance_dispatch.yaml'
         ), {'use_sim_time': True}],
-        remappings=[('entrances', '/fleet/entrances'), ('events', '/fleet/events')],
+        remappings=[
+            ('entrances', '/fleet/entrances'),
+            ('events', '/fleet/events'),
+            ('mission_result', '/fleet/mission_result'),
+        ],
         output='screen',
     )
     return actions + [dispatcher]
@@ -253,17 +266,18 @@ def create_room_explorer(robot: str, brief_visit: bool = False) -> Node:
         'behavior_trees',
         'observe_position.xml',
     )
-    overrides = {'use_sim_time': True, 'observation_behavior_tree': observation_tree}
+    parameters = [room_parameters]
     if brief_visit:
-        # The canonical Nav2 profile uses the protected footprint (0.191 m plus
-        # padding). A 0.25 m margin verifies entry yet fits the 0.40 m entry goal.
-        overrides.update(brief_visit=True, clearance=0.25, passage_clearance=0.25,
-                         observation_seconds=18.0, exploration_timeout=30.0)
+        # Apply the brief visit parameters on top of the common exploration configuration.
+        parameters.append(os.path.join(
+            get_package_share_directory('explorer'), 'config', 'brief_room_exploration.yaml'
+        ))
+    parameters.append({'use_sim_time': True, 'observation_behavior_tree': observation_tree})
     return Node(
         package='explorer',
         executable='room_explorer',
         namespace=robot,
-        parameters=[room_parameters, overrides],
+        parameters=parameters,
         output='screen',
     )
 
