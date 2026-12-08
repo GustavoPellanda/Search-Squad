@@ -1,31 +1,29 @@
 # Lembretes:
 
-- A navegação do scout ainda não considera curvas. Se der tempo, eu tenho que fazer algum sistema para diferenciar um buraco de porta de uma curva no corredor e fazer o robô virar quando encontrar uma parede de fundo. Por enquanto, também não tem nada para o caso de ter obstáculos ou bifurcações no corredor.
-
-- Fica legal criar uma central de resultados no do final da missão e colocar umas coisas visuais para fazer análises. Fica legal colocar um comparativo dos mapas feitos por cada robô individualmente com sobreposição ao ground truth do Gazebo com o mapa compartilhado. Que sabe as rotas que cada robô fez também. Pensar se tem mais alguma coisa. O mapa de entradas detectadas pelo scout fica legal também.
-
-- Às vezes as rotas dos explorers não ficam otimizadas porque o scout deixa uns pequenos espaços não mapeados por onde ele passou. Não decidi o que fazer em relação a isso ainda. 
-
 - Lembrar de escrever sobre a organização das tasks com IDs.
 
 # System overview:
 
-Every robot in the squad has a base anti-colison system, to prevent them from crashing into walls or obstacles. Using their Lidar sensors, they will stop if they're too close from an object in front of them. {Package: Lidar Safety}
+Every robot in the squad has a basic collision protection system to prevent it from crashing into walls or obstacles. Using its LiDAR, each robot can slow down or stop if an object is too close in its path. {Package: Lidar Safety}
 
-The execution of the mission starts with the Scout. This robot will have to navigate through an unknown environment, and uses a fuzzy control system to do so. The scout percieves the environment through it's lidar sensors. The points read by the sensors are used by a perception node to form straight lines, that can be interpreted as walls. Parelel walls, in a small distance from each other, make up a corridor. {Package: Perception}
+The mission starts with the Scout. This robot navigates through an unknown environment using a fuzzy control system. The Scout perceives the environment through its LiDAR. A perception node fits straight lines to groups of LiDAR points and interprets those lines as possible walls. Two roughly parallel walls within the expected width define the corridor and its centerline. {Package: Perception}
 
-A Fuzzy control system uses the detected walls to guide the Scout throgh corridors. Considering the distance between walls, how well centered the robot is and if it points in the same direction as the corridor, the fuzzy sistem makes the robot turn left or right. It also detects a back wall at the end of the corridor (explain how) and stops it when the corridor ends. {Package: Scout}
+The fuzzy control system uses the detected walls to guide the Scout through the corridor. It checks how far the robot is from the centerline and whether it points in the same direction as the corridor. Based on these two errors, it tells the Scout how fast to turn left or right.
 
-The scout creates a map... 
+The Scout can also detect a wall in front of it. The perception node looks for wall segments ahead that run across most of the corridor. When it finds them, it checks whether the corridor continues to one side. It looks for walls that form a new stretch of corridor and uses repeated LiDAR scans to check that the passage between them is clear. If it confirms a bend, the Scout moves to the point where the two centerlines meet, stops, rotates in place and continues once it detects the walls of the new corridor. If it reaches its stopping distance without finding a bend, it stops and checks whether the wall ahead is still visible before confirming the end of the corridor.
 
-Dispatcher sends explores to the rooms...
+Besides following the corridor and steering through bends, the Scout can detect entrances to rooms. A gap between measured wall segments is a candidate. The entrance detector confirms it when LiDAR rays pass through the gap and the Scout observes it from different positions. It then transforms the center of the entrance into map coordinates and publishes it as an (x, y) position. The entrances appear as markers over the shared map of the corridor. The dispatcher uses these entrance positions to assign destinations to the Explorers. {Package: Scout}
 
-room_explorer... (finish)
 
 # Lidar Safety package:
 
-### lidar_safety node:
+### safety_evaluator library:
 
+The `SafetyEvaluator` checks if the robot can move and brake without hitting an obstacle. The `command_gate` receives the LiDAR scan and odometry through ROS topics, then calls `evaluate()` directly in C++. It passes four arguments: the LiDAR points already transformed into the robot's current base frame, the requested linear and angular velocities, the velocities measured by odometry and the age of the scan.
+
+The evaluator represents the body and wheels as a rectangle. It predicts how that rectangle moves during the reaction time, which is the configured delay plus the age of the scan. After that, it reduces the linear and angular velocities independently at the configured deceleration rates until both reach zero. At each step it checks how close the LiDAR points would be to the rectangle in its predicted position and orientation. It does this for both the requested and measured motions. For example, if the robot is still moving forward when it receives a command to reverse, the evaluator also checks the space it needs to brake while going forward.
+
+The final decision can be `CLEAR`, `SLOW` or `STOP`. If the requested or measured motion brings the robot too close to an obstacle within the stop margin, the evaluator returns zero velocity. If the requested motion only brings it within the wider warning margin, it reduces both velocity components to 40% of the command by default, preserving the requested curvature, and checks the reduced motion again. If the path is clear, it returns the requested velocity as is. The `command_gate` takes the returned velocity and sends it to the Collision Monitor for the final check.
 
 # Perception package:
 
