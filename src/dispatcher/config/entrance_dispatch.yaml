@@ -7,8 +7,6 @@ entrance_dispatcher:
     passage_robot_distance: 0.40
     # Prefer explorers below this quota when more than one can take a room.
     rooms_per_explorer: 2
-    # The canonical world has four doorways. Wait for all four verified returns.
-    expected_rooms: 4
     approach_distance: 0.55
     # Match the NavFn goal tolerance used by the canonical profile.
     approach_goal_tolerance: 0.12

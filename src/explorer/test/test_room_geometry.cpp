@@ -51,43 +51,6 @@ TEST(RoomGeometry, ClosedObservedRoomHasNoFrontiers)
 }
 
 
-TEST(RoomGeometry, RegisteredRotationPreservesTheRoomAndEntryLeg)
-{
-    auto map = make_room();
-    geometry_msgs::msg::Point unrotated_robot;
-    unrotated_robot.x = 2.75;
-    unrotated_robot.y = 1.35;
-    const explorer::RoomGeometry unrotated(map, doorway(), 1.0, 0.22);
-    const auto reference = unrotated.analyze(unrotated_robot);
-    auto door = doorway();
-    const double half_turn = std::sqrt(0.5);
-    map.info.origin.position.x = 4.0;
-    map.info.origin.position.y = -2.0;
-    map.info.origin.orientation.z = half_turn;
-    map.info.origin.orientation.w = half_turn;
-    door.pose.position.x = 4.0 - 1.05;
-    door.pose.position.y = -2.0 + 2.75;
-    door.pose.orientation.z = 1.0;
-    door.pose.orientation.w = 0.0;
-
-    explorer::RoomGeometry geometry(map, door, 1.0, 0.22);
-    geometry_msgs::msg::Point robot;
-    robot.x = 4.0 - 1.35;
-    robot.y = -2.0 + 2.75;
-    const auto analysis = geometry.analyze(robot);
-    ASSERT_TRUE(analysis.seed_valid);
-    EXPECT_TRUE(analysis.jambs_observed);
-    EXPECT_EQ(analysis.known_cells, reference.known_cells);
-
-    const auto plan = geometry.plan_observation(analysis, robot, {}, {});
-    ASSERT_EQ(plan.waypoints.size(), 1U);
-    const auto & view = plan.waypoints.front();
-    EXPECT_NEAR(view.x, robot.x - 0.55, 1e-6);
-    EXPECT_NEAR(view.y, robot.y, 1e-6);
-    EXPECT_TRUE(geometry.return_segment_is_clear(robot, view));
-}
-
-
 TEST(RoomGeometry, UnobservedAreaRemainsAFrontier)
 {
     auto map = make_room();
@@ -236,24 +199,6 @@ TEST(RoomGeometry, FiniteDoorSealLeavesTheCorridorOutOfTheRoom)
     // A second opening away from the measured door connects the interior to the corridor.
     map.data[10 * 60 + 12] = 0;
     EXPECT_TRUE(geometry.analyze(seed).reaches_corridor);
-
-    // A recovery can use measured floor on the room side while leaving the leak
-    // visible to the coverage check and preserving every structural map cell.
-    for(int row = 32; row < 40; ++row) {
-        for(int column = 10; column < 22; ++column) map.data[row * 60 + column] = -1;
-    }
-    const auto original = map.data;
-    EXPECT_TRUE(geometry.analyze(seed).reaches_corridor);
-    const auto recovery = geometry.analyze(seed, true);
-    ASSERT_TRUE(recovery.seed_valid);
-    EXPECT_FALSE(recovery.reaches_corridor);
-    EXPECT_FALSE(recovery.region[geometry.index(2.75, 0.65)]);
-    const auto plan = geometry.plan_observation(recovery, seed, {}, {});
-    ASSERT_FALSE(plan.waypoints.empty());
-    for(const auto & waypoint : plan.waypoints) {
-        EXPECT_GT(waypoint.y, 1.25);
-    }
-    EXPECT_EQ(map.data, original);
 }
 
 

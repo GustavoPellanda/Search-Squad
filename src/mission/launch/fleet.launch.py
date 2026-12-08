@@ -139,9 +139,6 @@ def compose(context: LaunchContext) -> list:
         ))
 
     actions.extend(create_logging_actions(log_file, terminal_enabled))
-    if dispatch_entrances and (gui == 'true' or rviz_enabled):
-        # Start the subscriber now. The dispatcher result opens its window after the returns:
-        actions.append(create_mission_map_viewer())
     if rviz_enabled:
         view_robot = 'explorer_1' if fleet_navigation else robot
         actions.append(create_rviz_node(view_robot, mission_share, mode, mapping_backend))
@@ -224,25 +221,10 @@ def create_entrance_dispatch_actions() -> list:
         parameters=[os.path.join(
             get_package_share_directory('dispatcher'), 'config', 'entrance_dispatch.yaml'
         ), {'use_sim_time': True}],
-        remappings=[
-            ('entrances', '/fleet/entrances'),
-            ('events', '/fleet/events'),
-            ('mission_result', '/fleet/mission_result'),
-        ],
+        remappings=[('entrances', '/fleet/entrances'), ('events', '/fleet/events')],
         output='screen',
     )
     return actions + [dispatcher]
-
-
-def create_mission_map_viewer() -> Node:
-    """Show one comparison image from the three SLAM maps and the fused map."""
-    return Node(
-        package='mission',
-        executable='mission_map_viewer',
-        name='mission_map_viewer',
-        parameters=[{'use_sim_time': True}],
-        output='screen',
-    )
 
 
 def create_mapping_actions() -> list:
@@ -283,7 +265,7 @@ def create_room_explorer(robot: str, entry_already_reached: bool = False) -> Nod
     room_parameters = os.path.join(
         get_package_share_directory('explorer'), 'config', 'room_exploration.yaml'
     )
-    # Parallel SLAM supplies each Explorer's registered grid for interior planning.
+    # Parallel SLAM supplies a separate revision stamp from each explorer's own map.
     overrides = {'use_sim_time': True, 'entry_already_reached': entry_already_reached,
                  'require_local_map': entry_already_reached}
     return Node(

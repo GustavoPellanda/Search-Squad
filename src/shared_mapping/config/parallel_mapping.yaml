@@ -12,5 +12,3 @@ map_fusion:
     resolution: 0.05
     map_timeout: 3.0
     max_cells: 2000000
-    # In this band around the Scout's measured track, honor its observed free floor.
-    scout_corridor_radius: 0.65

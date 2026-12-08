@@ -110,22 +110,14 @@ RoomGeometry::RoomGeometry(
         1.0 - 2.0 * (q.y * q.y + q.z * q.z));
     normal_x_ = std::cos(yaw);
     normal_y_ = std::sin(yaw);
-    const auto & grid_rotation = map_.info.origin.orientation;
-    const double grid_yaw = 2.0 * std::atan2(grid_rotation.z, grid_rotation.w);
-    grid_cosine_ = std::cos(grid_yaw);
-    grid_sine_ = std::sin(grid_yaw);
 }
 
 
 // Convert metric map coordinates to a bounded row-major grid index:
 int RoomGeometry::index(double x, double y) const
 {
-    const double dx = x - map_.info.origin.position.x;
-    const double dy = y - map_.info.origin.position.y;
-    const double grid_x = grid_cosine_ * dx + grid_sine_ * dy;
-    const double grid_y = -grid_sine_ * dx + grid_cosine_ * dy;
-    const double column = std::floor(grid_x / map_.info.resolution);
-    const double row = std::floor(grid_y / map_.info.resolution);
+    const double column = std::floor((x - map_.info.origin.position.x) / map_.info.resolution);
+    const double row = std::floor((y - map_.info.origin.position.y) / map_.info.resolution);
     if(!std::isfinite(column) || !std::isfinite(row)) return -1;
     if(column < 0 || row < 0 || column >= map_.info.width || row >= map_.info.height) return -1;
     return int(row) * map_.info.width + int(column);
@@ -136,10 +128,10 @@ int RoomGeometry::index(double x, double y) const
 geometry_msgs::msg::Point RoomGeometry::point(int cell) const
 {
     geometry_msgs::msg::Point result;
-    const double grid_x = (cell % map_.info.width + 0.5) * map_.info.resolution;
-    const double grid_y = (cell / map_.info.width + 0.5) * map_.info.resolution;
-    result.x = map_.info.origin.position.x + grid_cosine_ * grid_x - grid_sine_ * grid_y;
-    result.y = map_.info.origin.position.y + grid_sine_ * grid_x + grid_cosine_ * grid_y;
+    result.x = map_.info.origin.position.x +
+        (cell % map_.info.width + 0.5) * map_.info.resolution;
+    result.y = map_.info.origin.position.y +
+        (cell / map_.info.width + 0.5) * map_.info.resolution;
     return result;
 }
 
@@ -255,9 +247,8 @@ bool RoomGeometry::has_clearance(int cell, double radius_m) const
     for(int dy = -radius; dy <= radius; ++dy) {
         for(int dx = -radius; dx <= radius; ++dx) {
             if(std::hypot(dx, dy) * map_.info.resolution > radius_m) continue;
-            const double offset_x = (grid_cosine_ * dx - grid_sine_ * dy) * map_.info.resolution;
-            const double offset_y = (grid_sine_ * dx + grid_cosine_ * dy) * map_.info.resolution;
-            if(!free(index(center.x + offset_x, center.y + offset_y))) return false;
+            if(!free(index(center.x + dx * map_.info.resolution,
+                center.y + dy * map_.info.resolution))) return false;
         }
     }
     return true;
@@ -310,17 +301,15 @@ std::vector<int> RoomGeometry::neighbors(int cell, bool diagonal) const
 }
 
 
-// Grow observed floor and group frontiers, with a room-side limit for recovery:
-RoomAnalysis RoomGeometry::analyze(const Point & seed, bool restrict_to_room_side) const
+// Grow the interior from the entry, then group its unresolved boundary:
+RoomAnalysis RoomGeometry::analyze(const geometry_msgs::msg::Point & seed) const
 {
     RoomAnalysis result;
     result.region.resize(map_.data.size(), 0);
     result.safe.resize(map_.data.size(), 0);
     result.wide.resize(map_.data.size(), 0);
     const int first = nearby_floor_seed(seed);
-    if(first < 0 || (restrict_to_room_side && depth(point(first)) <= DOOR_DEPTH_MARGIN)) {
-        return result;
-    }
+    if(first < 0) return result;
 
     // The free-space flood cannot cross the sealed aperture. Its other bounds
     // come from the map. Reaching the outside of the door indicates a leak.
@@ -341,9 +330,6 @@ RoomAnalysis RoomGeometry::analyze(const Point & seed, bool restrict_to_room_sid
         }
         for(const int neighbor : neighbors(cell)) {
             if(result.region[neighbor] || !free(neighbor) || door_cell(neighbor)) continue;
-            // A displaced wall can leave a connection outside the finite door
-            // seal. Limit recovery routes to observed floor in front of the wall plane:
-            if(restrict_to_room_side && depth(point(neighbor)) <= DOOR_DEPTH_MARGIN) continue;
             result.region[neighbor] = true;
             interior.push_back(neighbor);
         }
@@ -364,7 +350,6 @@ RoomAnalysis RoomGeometry::analyze(const Point & seed, bool restrict_to_room_sid
         if(adjacent.size() < GRID_DIRECTIONS.size()) frontier[cell] = true;
         for(const int neighbor : adjacent) {
             if(!unknown(neighbor) || door_cell(neighbor)) continue;
-            if(restrict_to_room_side && depth(point(neighbor)) <= DOOR_DEPTH_MARGIN) continue;
             if(wall_edge(cell, neighbor) || raster_hole(neighbor)) supported_gap = true;
             else frontier[cell] = true;
         }
@@ -389,7 +374,6 @@ RoomAnalysis RoomGeometry::analyze(const Point & seed, bool restrict_to_room_sid
 }
 
 
-// Exclude the strip next to occupied cells from the estimated room floor:
 bool RoomGeometry::near_observed_obstacle(int cell) const
 {
     const auto center = point(cell);
@@ -407,14 +391,12 @@ bool RoomGeometry::near_observed_obstacle(int cell) const
 
 // Flood the accessible enclosure with both free and unknown floor. The
 // footprint margin closes narrow raster slits in a measured wall. An opening
-// wide enough to reach the corridor or grid edge leaves the area unavailable:
+// wide enough to reach the corridor or grid edge leaves the area unavailable.
 std::optional<double> RoomGeometry::estimate_coverage(const Point & seed) const
 {
     const int first = nearby_floor_seed(seed);
-    if(first < 0 || near_observed_obstacle(first)) return std::nullopt;
-    if(!jamb_observed(-1.0) || !jamb_observed(1.0)) return std::nullopt;
-
-    // Count observed cells within the flood. Unseen floor adds to the denominator:
+    if(first < 0 || near_observed_obstacle(first) ||
+        !jamb_observed(-1.0) || !jamb_observed(1.0)) return std::nullopt;
     std::vector<std::uint8_t> visited(map_.data.size(), false);
     std::vector<int> interior{first};
     visited[first] = true;
@@ -423,12 +405,10 @@ std::optional<double> RoomGeometry::estimate_coverage(const Point & seed) const
         const int cell = interior[i];
         const auto position = point(cell);
         const auto adjacent = neighbors(cell);
-        const bool reaches_extent = adjacent.size() < GRID_DIRECTIONS.size();
-        if(reaches_extent) return std::nullopt;
-        const bool reaches_corridor = depth(position) < -clearance_ &&
-            std::abs(lateral(position)) < half_width_;
-        if(reaches_corridor) return std::nullopt;
-
+        if(adjacent.size() < GRID_DIRECTIONS.size() ||
+            (depth(position) < -clearance_ && std::abs(lateral(position)) < half_width_)) {
+            return std::nullopt;
+        }
         if(free(cell)) ++observed;
         for(const int neighbor : adjacent) {
             if(visited[neighbor]) continue;
@@ -474,8 +454,7 @@ bool RoomGeometry::clear_segment(
 std::vector<RoomGeometry::Point> RoomGeometry::clearance_step(
     const RoomAnalysis & analysis,
     const Point & robot,
-    const std::vector<Point> & blocked,
-    double minimum_depth
+    const std::vector<Point> & blocked
 ) const
 {
     const int first = index(robot.x, robot.y);
@@ -489,7 +468,6 @@ std::vector<RoomGeometry::Point> RoomGeometry::clearance_step(
     for(std::size_t cell = 0; cell < analysis.safe.size(); ++cell) {
         if(!analysis.safe[cell]) continue;
         const auto candidate = point(cell);
-        if(depth(candidate) < minimum_depth) continue;
         const double distance = std::hypot(candidate.x - robot.x, candidate.y - robot.y);
         if(distance < MIN_CLEARANCE_STEP || distance >= nearest_distance ||
             near_position(candidate, blocked, BLOCKED_LEG_SEPARATION) ||
@@ -499,32 +477,6 @@ std::vector<RoomGeometry::Point> RoomGeometry::clearance_step(
     }
     if(nearest < 0) return {};
     return {point(nearest)};
-}
-
-
-// Continue inward from the doorway where a direct measured leg can expose more floor:
-std::vector<RoomGeometry::Point> RoomGeometry::entry_observation_step(
-    const Point & robot,
-    const std::vector<Point> & blocked
-) const
-{
-    const double start_depth = depth(robot);
-    if(start_depth < clearance_ || start_depth >= 2.0 * clearance_ ||
-        std::abs(lateral(robot)) > half_width_ - clearance_) {
-        return {};
-    }
-
-    // Try a meaningful straight leg before allowing lateral frontier moves at the jambs:
-    for(const double length : {0.55, 0.45, 0.35}) {
-        Point candidate = robot;
-        candidate.x += length * normal_x_;
-        candidate.y += length * normal_y_;
-        if(!near_position(candidate, blocked, BLOCKED_LEG_SEPARATION) &&
-            return_segment_is_clear(robot, candidate)) {
-            return {candidate};
-        }
-    }
-    return {};
 }
 
 
@@ -578,37 +530,23 @@ RoomGeometry::Routes RoomGeometry::find_routes(
 }
 
 
-// Skip grid corners when the entire straight line has the required clearance:
+// Skip grid corners when the entire straight line has the required clearance.
 std::vector<RoomGeometry::Point> RoomGeometry::straighten_route(
-    const Routes & routes,
-    const Point & robot,
-    int start,
-    int goal
+    const Routes & routes, const Point & robot, int start, int goal
 ) const
 {
-    // Follow the route parents back from the goal. Consume them from the other end:
     std::vector<int> reversed;
-    for(int cell = goal; cell != start; cell = routes.parent[cell]) {
-        reversed.push_back(cell);
-    }
-
+    for(int cell = goal; cell != start; cell = routes.parent[cell]) reversed.push_back(cell);
     std::vector<Point> waypoints;
     Point from = robot;
     while(!reversed.empty()) {
-        // Try the farthest route cell within the leg length, then work back until clear:
         std::size_t next = reversed.size() - 1;
-        while(next > 0) {
-            const Point candidate = point(reversed[next - 1]);
-            const double length = std::hypot(candidate.x - from.x, candidate.y - from.y);
-            const bool within_leg_length = length <= MAX_SEGMENT_LENGTH;
-            if(!within_leg_length) break;
-            --next;
-        }
+        while(next > 0 && std::hypot(point(reversed[next - 1]).x - from.x,
+            point(reversed[next - 1]).y - from.y) <= MAX_SEGMENT_LENGTH) --next;
         for(; next < reversed.size(); ++next) {
             if(clear_segment(from, point(reversed[next]), routes.allowed)) break;
         }
         if(next == reversed.size()) return {};
-
         from = point(reversed[next]);
         waypoints.push_back(from);
         reversed.resize(next);
@@ -626,21 +564,13 @@ ObservationPlan RoomGeometry::plan_observation(
     const ObservationPreferences & preferences
 ) const
 {
-    // Precompute reachable routes from the Explorer's current map cell:
     const int first = index(robot.x, robot.y);
     if(first < 0 || !analysis.seed_valid || analysis.reaches_corridor) return {};
-    auto entry_step = entry_observation_step(robot, blocked);
-    if(!entry_step.empty()) return {std::move(entry_step), {}};
-    const double robot_depth = depth(robot);
-    // During entry, prefer space deeper into the room over another stop beside the jambs:
-    const double minimum_depth = robot_depth < 0.80 && std::abs(lateral(robot)) < half_width_ ?
-        robot_depth + 0.10 : -std::numeric_limits<double>::infinity();
-    if(!analysis.safe[first]) {
-        return {clearance_step(analysis, robot, blocked, minimum_depth), {}};
-    }
+    if(!analysis.safe[first]) return {clearance_step(analysis, robot, blocked), {}};
     const auto routes = find_routes(analysis, first, blocked);
 
-    // Sample the unknown-facing edge of each frontier to estimate its observation value:
+    // Sample unknown-facing edges. The unknown extent behind each edge is a
+    // utility estimate for planning only, never evidence that the space is free.
     struct FrontierEdge {
         geometry_msgs::msg::Point position;
         double outward_x;
@@ -658,31 +588,21 @@ ObservationPlan RoomGeometry::plan_observation(
             const auto boundary = point(cell);
             const double edge_length = std::min(stride, cluster.size() - sample) * resolution;
             for(const auto & direction : GRID_DIRECTIONS) {
-                const double outward_x = grid_cosine_ * direction[0] - grid_sine_ * direction[1];
-                const double outward_y = grid_sine_ * direction[0] + grid_cosine_ * direction[1];
-                const int neighbor = index(
-                    boundary.x + resolution * outward_x,
-                    boundary.y + resolution * outward_y
-                );
+                const double outward_x = direction[0];
+                const double outward_y = direction[1];
+                const int neighbor = index(boundary.x + resolution * outward_x,
+                    boundary.y + resolution * outward_y);
                 if(neighbor >= 0 && (!unknown(neighbor) || door_cell(neighbor) ||
-                    wall_edge(cell, neighbor) || raster_hole(neighbor))) {
-                    continue;
-                }
-
-                // Approximate the unseen patch as a rectangle extending along the edge normal:
+                    wall_edge(cell, neighbor) || raster_hole(neighbor))) continue;
                 double depth = resolution;
                 while(depth + resolution <= UNKNOWN_LOOKAHEAD) {
                     const double lookahead = depth + resolution;
-                    const int lookahead_cell = index(
-                        boundary.x + lookahead * outward_x,
-                        boundary.y + lookahead * outward_y
-                    );
+                    const int lookahead_cell = index(boundary.x + lookahead * outward_x,
+                        boundary.y + lookahead * outward_y);
                     if(lookahead_cell >= 0 && !unknown(lookahead_cell)) break;
                     depth = lookahead;
                 }
                 FrontierEdge edge{boundary, outward_x, outward_y, depth, edge_length * depth, {}};
-
-                // Retain prior views with a clear ray to this edge to downweight similar views:
                 for(const auto & previous : observed) {
                     if(std::hypot(boundary.x - previous.x, boundary.y - previous.y) <= VIEW_RANGE &&
                         clear_segment(previous, boundary, analysis.region)) {
@@ -694,7 +614,8 @@ ObservationPlan RoomGeometry::plan_observation(
         }
     }
 
-    // Score reachable viewpoints by observable area and the cost of reaching them:
+    // A head-on view exposes more unseen floor than a tangential one. Normalize
+    // the visible area by range and travel cost to favor efficient viewpoints.
     const auto score_view = [&](int candidate, std::vector<Point> * unknown_in_view) {
         const auto position = point(candidate);
         double visible_area = 0.0;
@@ -703,13 +624,10 @@ ObservationPlan RoomGeometry::plan_observation(
             const double dy = edge.position.y - position.y;
             const double range = std::hypot(dx, dy);
             if(range < clearance_ || range > VIEW_RANGE) continue;
-
-            // The normalized dot product is largest for a head-on view of the unknown edge:
             const double incidence = (dx * edge.outward_x + dy * edge.outward_y) / range;
             if(incidence <= 0.15 || !clear_segment(position, edge.position, analysis.region)) {
                 continue;
             }
-
             // If an observation from the same side and a comparable range
             // left this cell unknown, prefer a different bearing around the
             // occluder or a substantially closer view. Keep the edge unresolved.
@@ -725,8 +643,7 @@ ObservationPlan RoomGeometry::plan_observation(
                     break;
                 }
             }
-            const double range_penalty = 1.0 + range * range;
-            visible_area += novelty * edge.area * incidence / range_penalty;
+            visible_area += novelty * edge.area * incidence / (1.0 + range * range);
             if(unknown_in_view) {
                 // Keep the unknown samples behind each visible edge for the
                 // selected destination. Coordinates remain valid if the grid resizes.
@@ -742,7 +659,6 @@ ObservationPlan RoomGeometry::plan_observation(
         return visible_area / (1.0 + travel_cost);
     };
 
-    // Sample reachable cells at metric spacing and keep the best complete route:
     ObservationPlan best;
     int best_view = -1;
     double best_score = 0.0;
@@ -752,18 +668,15 @@ ObservationPlan RoomGeometry::plan_observation(
             const int candidate = row * map_.info.width + column;
             if(!std::isfinite(routes.travel[candidate])) continue;
             const auto position = point(candidate);
-            if(depth(position) < minimum_depth) continue;
             if(std::hypot(robot.x - position.x, robot.y - position.y) < MIN_VIEW_TRAVEL) continue;
             if(near_position(position, observed, VISIT_SEPARATION)) continue;
             const double clearance_factor = analysis.wide[candidate] ? 1.0 : 0.6;
             const double base_score = score_view(candidate, nullptr) * clearance_factor;
-
-            // Turn and revisit penalties lower the score, so prune before building a route:
+            // Both new costs only reduce utility. Build and score the route
+            // only when its visibility and travel score could still win.
             if(base_score <= best_score) continue;
             auto route = straighten_route(routes, robot, first, candidate);
             if(route.empty()) continue;
-            if(std::isfinite(minimum_depth) &&
-                depth(route.front()) < robot_depth - resolution) continue;
 
             double turn_cost = 0.0;
             if(preferences.recent_heading_in_map && preferences.direction_change_weight > 0.0) {
@@ -778,7 +691,8 @@ ObservationPlan RoomGeometry::plan_observation(
                 revisit_cost = preferences.revisit_weight *
                     repeated_route_fraction(robot, route, preferences);
             }
-            // Divide by the relative costs so a revisit remains eligible if it is the only route:
+            // Apply bounded relative costs so even weak frontiers remain
+            // eligible when they can only be seen by coming back along a route.
             const double score = base_score / (1.0 + turn_cost + revisit_cost);
             if(score <= best_score) continue;
             best_score = score;
@@ -786,11 +700,7 @@ ObservationPlan RoomGeometry::plan_observation(
             best.waypoints = std::move(route);
         }
     }
-
-    // Store only the winning view's targets so motion can stop if they are mapped en route:
-    if(best_view >= 0) {
-        score_view(best_view, &best.unknown_in_view);
-    }
+    if(best_view >= 0) score_view(best_view, &best.unknown_in_view);
     return best;
 }
 
@@ -819,12 +729,8 @@ std::vector<RoomGeometry::Point> RoomGeometry::plan_return(
     const int first = index(robot.x, robot.y);
     const int goal = index(entry.x, entry.y);
     if(first < 0 || goal < 0 || !analysis.seed_valid || analysis.reaches_corridor ||
-        !analysis.region[goal] || near_position(entry, blocked, BLOCKED_LEG_SEPARATION)) {
-        return {};
-    }
-    if(!analysis.safe[first]) {
-        return clearance_step(analysis, robot, blocked, -std::numeric_limits<double>::infinity());
-    }
+        !analysis.region[goal]) return {};
+    if(!analysis.safe[first]) return clearance_step(analysis, robot, blocked);
 
     const auto routes = find_routes(analysis, first, blocked);
     int best = -1;

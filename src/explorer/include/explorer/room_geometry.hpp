@@ -50,10 +50,7 @@ class RoomGeometry
         double doorway_width,                               // Observed clear opening, metres.
         double clearance                                    // Planning circle radius, metres.
     );
-    RoomAnalysis analyze(
-        const geometry_msgs::msg::Point & seed,
-        bool restrict_to_room_side = false
-    ) const;
+    RoomAnalysis analyze(const geometry_msgs::msg::Point & seed) const;
     std::optional<double> estimate_coverage(const geometry_msgs::msg::Point & seed) const;
     ObservationPlan plan_observation(
         const RoomAnalysis & analysis,
@@ -104,16 +101,8 @@ class RoomGeometry
         const std::vector<std::uint8_t> & allowed,
         double initial_unknown_radius = 0.0
     ) const;
-    std::vector<Point> clearance_step(
-        const RoomAnalysis & analysis,
-        const Point & robot,
-        const std::vector<Point> & blocked,
-        double minimum_depth
-    ) const;
-    std::vector<Point> entry_observation_step(
-        const Point & robot,
-        const std::vector<Point> & blocked
-    ) const;
+    std::vector<Point> clearance_step(const RoomAnalysis & analysis, const Point & robot,
+        const std::vector<Point> & blocked) const;
     Routes find_routes(const RoomAnalysis & analysis, int start,
         const std::vector<Point> & blocked) const;
     std::vector<Point> straighten_route(const Routes & routes, const Point & robot,
@@ -127,8 +116,6 @@ class RoomGeometry
     double normal_y_;
     double half_width_;
     double clearance_;
-    double grid_cosine_ = 1.0;
-    double grid_sine_ = 0.0;
 };
 
 }

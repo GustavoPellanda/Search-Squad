@@ -142,16 +142,13 @@ def load_navigation_parameters(robot: str, test_map: str) -> dict:
         navigation_share, 'behavior_trees', 'navigate_pose.xml'
     )
 
-    # Resolve the shared map and each robot's LiDAR topic in the private costmaps:
+    # Both explorers consume the same absolute structural-map topic, regardless
+    # of their private Nav2 namespaces. No per-robot map or costmap is a substitute.
+    # The explicit saved-map diagnostic is the only exception; it cannot run in room mode:
     map_topic = '/navigation_test_map' if test_map else '/map'
     for costmap in ('global_costmap', 'local_costmap'):
         costmap_parameters = parameters[costmap][costmap]['ros__parameters']
         costmap_parameters['static_layer']['map_topic'] = map_topic
-        # Nav2 looks up the 'scan' source settings by identifier. Keep the key
-        # and observation_sources intact, and namespace only the ROS topic:
-        scan_parameters = costmap_parameters['obstacle_layer']['scan']
-        if scan_parameters['topic'] == 'scan':
-            scan_parameters['topic'] = '/' + robot + '/scan'
 
     if test_map:
         parameters['map_server'] = {'ros__parameters': {
@@ -175,7 +172,7 @@ def resolve_parameters(value, robot: str):
         return [resolve_parameters(item, robot) for item in value]
     if value in ('base_footprint', 'odom'):
         return robot + '/' + value
-    if value == 'room_filter_info':
+    if value in ('scan', 'room_filter_info'):
         return '/' + robot + '/' + value
     return value
 

@@ -5,7 +5,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -26,8 +25,6 @@ Each input replaces its previous snapshot. Every output starts unknown and is
 rebuilt from the latest complete snapshots, so changed local maps do not leave
 permanently accumulated pixels behind. A temporarily stale source keeps its last
 registered structure while current inputs continue mapping. Alignment comes from TF.
-Within the sampled Scout track, its observed free floor takes precedence over
-conflicting Explorer wall cells that could block corridor navigation.
 This conservative raster fusion does not optimize trajectories between robots.
 */
 class MapFusion : public rclcpp::Node
@@ -52,24 +49,16 @@ class MapFusion : public rclcpp::Node
     void receive_map(nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid, std::size_t index);
     bool validate_map(const nav_msgs::msg::OccupancyGrid & grid, const Source & source) const;
     void compose_map();
-    void record_scout_position();
     bool prepare_sources();
     void register_pending_map(Source & source, const rclcpp::Time & current_time);
     bool allocate_shared_grid(nav_msgs::msg::OccupancyGrid & result);
     void project_source(const Source & source, nav_msgs::msg::OccupancyGrid & result) const;
-    void preserve_scout_floor(nav_msgs::msg::OccupancyGrid & result) const;
-    static std::optional<int8_t> sample_grid(
-        const nav_msgs::msg::OccupancyGrid & grid,
-        const tf2::Vector3 & position_in_grid
-    );
     void publish_status(bool usable);
 
     std::vector<Source> sources_;
     std::vector<rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr> subscriptions_;
     double resolution_ = 0.05;
     double map_timeout_ = 3.0;
-    double scout_corridor_radius_ = 0.0;
-    std::vector<tf2::Vector3> scout_track_;
     std::size_t max_cells_ = 2000000;
     bool dirty_ = true;
     bool has_complete_map_ = false;
@@ -91,14 +80,10 @@ MapFusion::MapFusion() : Node("map_fusion"), buffer_(get_clock()), listener_(buf
     }
     resolution_ = declare_parameter("resolution", 0.05);
     map_timeout_ = declare_parameter("map_timeout", 3.0);
-    scout_corridor_radius_ = declare_parameter("scout_corridor_radius", 0.0);
     const int max_cells = declare_parameter("max_cells", 2000000);
     if(!std::isfinite(resolution_) || resolution_ < 0.02 || resolution_ > 0.2 ||
         !std::isfinite(map_timeout_) || map_timeout_ <= 0.0 || max_cells < 100) {
         throw std::invalid_argument("Invalid fusion resolution, timeout or grid size limit");
-    }
-    if(!std::isfinite(scout_corridor_radius_) || scout_corridor_radius_ < 0.0) {
-        throw std::invalid_argument("scout_corridor_radius must be finite and nonnegative");
     }
     max_cells_ = static_cast<std::size_t>(max_cells);
     sources_.resize(names.size());
@@ -141,7 +126,6 @@ void MapFusion::receive_map(
 }
 
 
-// Validate grid dimensions, the expected map frame and planar map origin:
 bool MapFusion::validate_map(
     const nav_msgs::msg::OccupancyGrid & grid, const Source & source
 ) const
@@ -167,10 +151,8 @@ bool MapFusion::validate_map(
 }
 
 
-// Rebuild the public grid from registered snapshots and the measured Scout track:
 void MapFusion::compose_map()
 {
-    record_scout_position();
     if(!prepare_sources()) {
         // Keep the last coherent retained map, without refreshing its acquisition stamp.
         publish_status(false);
@@ -185,45 +167,11 @@ void MapFusion::compose_map()
         publish_status(false);
         return;
     }
-    for(const auto & source : sources_) {
-        project_source(source, result);
-    }
-    preserve_scout_floor(result);
+    for(const auto & source : sources_) project_source(source, result);
     map_publisher_->publish(result);
     has_complete_map_ = true;
     publish_status(true);
     dirty_ = false;
-}
-
-
-// Record actual Scout positions in map from its SLAM and encoder TF chain:
-void MapFusion::record_scout_position()
-{
-    if(scout_corridor_radius_ == 0.0) return;
-    try {
-        const auto pose = buffer_.lookupTransform(
-            "map",
-            sources_.front().name + "/base_footprint",
-            tf2::TimePointZero
-        );
-        const double age = (now() - rclcpp::Time(pose.header.stamp)).seconds();
-        const auto & translation = pose.transform.translation;
-        if(age < -0.05 || age > 1.0 || !std::isfinite(translation.x) ||
-            !std::isfinite(translation.y)) {
-            return;
-        }
-
-        // Samples three grid cells apart overlap at the configured corridor radius.
-        // Only add a disk at a measured pose, including when TF jumps across cells:
-        const tf2::Vector3 point(translation.x, translation.y, 0.0);
-        if(scout_track_.empty() || point.distance(scout_track_.back()) >= 3.0 * resolution_) {
-            scout_track_.push_back(point);
-            dirty_ = true;
-        }
-    }
-    catch(const tf2::TransformException &) {
-        // The first Scout map-to-odom transform arrives after its first accepted scan.
-    }
 }
 
 
@@ -334,7 +282,6 @@ bool MapFusion::allocate_shared_grid(nav_msgs::msg::OccupancyGrid & result)
 }
 
 
-// Project each source independently so occupied observations can be combined:
 void MapFusion::project_source(
     const Source & source, nav_msgs::msg::OccupancyGrid & result
 ) const
@@ -349,77 +296,16 @@ void MapFusion::project_source(
                 result.info.origin.position.x + (column + 0.5) * resolution_,
                 result.info.origin.position.y + (row + 0.5) * resolution_, 0.0
             );
-            const auto occupancy = sample_grid(grid, center);
-            if(!occupancy) continue;
+            const int x = static_cast<int>(std::floor(center.x() / grid.info.resolution));
+            const int y = static_cast<int>(std::floor(center.y() / grid.info.resolution));
+            if(x < 0 || y < 0 || x >= static_cast<int>(grid.info.width) ||
+                y >= static_cast<int>(grid.info.height)) continue;
             auto & target = result.data[column + row * result.info.width];
-            target = std::max(target, *occupancy);
+            // Conservative independent-map fusion: occupied wins over free.
+            // Start over for every composition; repeated grids do not increase confidence.
+            target = std::max(target, grid.data[x + y * grid.info.width]);
         }
     }
-}
-
-
-// Prefer Scout free observations only near the path it physically traversed:
-void MapFusion::preserve_scout_floor(nav_msgs::msg::OccupancyGrid & result) const
-{
-    if(scout_track_.empty()) return;
-    const auto & scout = sources_.front();
-    const auto scout_grid_from_map = scout.map_from_grid.inverse();
-    const double radius_squared = scout_corridor_radius_ * scout_corridor_radius_;
-    const auto & origin = result.info.origin.position;
-
-    for(const auto & point : scout_track_) {
-        // Inspect a small grid rectangle around this pose, then keep only centers
-        // within the circular band. Unknown Scout cells retain the ordinary fusion:
-        const auto first_column = std::max(
-            0.0, std::floor((point.x() - scout_corridor_radius_ - origin.x) / resolution_)
-        );
-        const auto first_row = std::max(
-            0.0, std::floor((point.y() - scout_corridor_radius_ - origin.y) / resolution_)
-        );
-        const auto end_column = std::min(
-            static_cast<double>(result.info.width),
-            std::ceil((point.x() + scout_corridor_radius_ - origin.x) / resolution_)
-        );
-        const auto end_row = std::min(
-            static_cast<double>(result.info.height),
-            std::ceil((point.y() + scout_corridor_radius_ - origin.y) / resolution_)
-        );
-        if(first_column >= end_column || first_row >= end_row) continue;
-
-        for(auto row = static_cast<uint32_t>(first_row); row < end_row; ++row) {
-            for(auto column = static_cast<uint32_t>(first_column); column < end_column; ++column) {
-                auto & target = result.data[column + row * result.info.width];
-                if(target <= 0) continue;
-                const tf2::Vector3 center(
-                    origin.x + (column + 0.5) * resolution_,
-                    origin.y + (row + 0.5) * resolution_,
-                    0.0
-                );
-                if(center.distance2(point) > radius_squared) continue;
-
-                const auto occupancy = sample_grid(*scout.grid, scout_grid_from_map * center);
-                if(occupancy && *occupancy == 0) {
-                    target = 0;
-                }
-            }
-        }
-    }
-}
-
-
-// Sample the cell containing a point expressed from the source grid origin:
-std::optional<int8_t> MapFusion::sample_grid(
-    const nav_msgs::msg::OccupancyGrid & grid,
-    const tf2::Vector3 & position_in_grid
-)
-{
-    const double column = std::floor(position_in_grid.x() / grid.info.resolution);
-    const double row = std::floor(position_in_grid.y() / grid.info.resolution);
-    if(column < 0 || row < 0 || column >= grid.info.width || row >= grid.info.height) {
-        return std::nullopt;
-    }
-    return grid.data[static_cast<std::size_t>(column) +
-        static_cast<std::size_t>(row) * grid.info.width];
 }
 
 

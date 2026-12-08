@@ -331,19 +331,19 @@
     </model>
     <model name="north_west_cabinet">
       <static>true</static>
-      <pose>-1.65 3.05 0.4 0 0 0</pose>
+      <pose>-1.45 3.8 0.4 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
           <material>
@@ -353,26 +353,122 @@
         </visual>
       </link>
     </model>
-    <model name="north_east_cabinet">
+    <model name="north_west_screen">
       <static>true</static>
-      <pose>4.10 3.60 0.4 0 0 0</pose>
+      <pose>-4.4 3 0.5 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.65 0.5 0.8</size>
+              <size>0.18 1.4 1.0</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.65 0.5 0.8</size>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.4 0.3 1</ambient>
+            <diffuse>0.5 0.4 0.3 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="north_west_hidden_box">
+      <static>true</static>
+      <pose>-5.0 4.0 0.325 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.7 0.35 0.2 1</ambient>
+            <diffuse>0.7 0.35 0.2 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="north_east_cabinet">
+      <static>true</static>
+      <pose>4.55 3.8 0.4 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.7 1.0 0.8</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
           <material>
             <ambient>0.3 0.45 0.6 1</ambient>
             <diffuse>0.3 0.45 0.6 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="north_east_screen">
+      <static>true</static>
+      <pose>1.6 3 0.5 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.4 0.3 1</ambient>
+            <diffuse>0.5 0.4 0.3 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="north_east_hidden_box">
+      <static>true</static>
+      <pose>1.0 4.0 0.325 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.7 0.35 0.2 1</ambient>
+            <diffuse>0.7 0.35 0.2 1</diffuse>
           </material>
         </visual>
       </link>
@@ -475,43 +571,91 @@
     </model>
     <model name="south_west_cabinet">
       <static>true</static>
-      <pose>-1.65 -3.0 0.4 0 0 0</pose>
+      <pose>-1.45 -3.8 0.4 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
           <material>
             <ambient>0.3 0.45 0.6 1</ambient>
             <diffuse>0.3 0.45 0.6 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="south_west_screen">
+      <static>true</static>
+      <pose>-4.4 -3 0.5 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.4 0.3 1</ambient>
+            <diffuse>0.5 0.4 0.3 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="south_west_hidden_box">
+      <static>true</static>
+      <pose>-5.0 -4.0 0.325 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.7 0.35 0.2 1</ambient>
+            <diffuse>0.7 0.35 0.2 1</diffuse>
           </material>
         </visual>
       </link>
     </model>
     <model name="south_east_cabinet">
       <static>true</static>
-      <pose>4.35 -3.0 0.4 0 0 0</pose>
+      <pose>4.55 -3.8 0.4 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.65 0.8 0.8</size>
+              <size>0.7 1.0 0.8</size>
             </box>
           </geometry>
           <material>
@@ -521,21 +665,69 @@
         </visual>
       </link>
     </model>
-    <model name="room_box">
+    <model name="south_east_screen">
       <static>true</static>
-      <pose>-4.20 3.05 0.35 0 0 0</pose>
+      <pose>1.6 -3 0.5 0 0 0</pose>
       <link name="body">
         <collision name="collision">
           <geometry>
             <box>
-              <size>0.75 0.35 0.7</size>
+              <size>0.18 1.4 1.0</size>
             </box>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
             <box>
-              <size>0.75 0.35 0.7</size>
+              <size>0.18 1.4 1.0</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.5 0.4 0.3 1</ambient>
+            <diffuse>0.5 0.4 0.3 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="south_east_hidden_box">
+      <static>true</static>
+      <pose>1.0 -4.0 0.325 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>0.45 0.5 0.65</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.7 0.35 0.2 1</ambient>
+            <diffuse>0.7 0.35 0.2 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="room_box">
+      <static>true</static>
+      <pose>-3 4.0 0.35 0 0 0</pose>
+      <link name="body">
+        <collision name="collision">
+          <geometry>
+            <box>
+              <size>1.0 0.35 0.7</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="visual">
+          <geometry>
+            <box>
+              <size>1.0 0.35 0.7</size>
             </box>
           </geometry>
           <material>

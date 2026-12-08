@@ -30,9 +30,9 @@
 
 /*
 Coordinate one ExploreRoom task. Approach and entry may be delivered by the
-dispatcher. Inside the room, select views in the robot's registered local grid
-and track short legs and the return trace in encoder odometry. Only the leased
-reactive source can move the robot. Mapping and the verified exit are independent.
+dispatcher. Inside the room, select views in the shared map and track each short
+leg in encoder odometry. Only the supervisor's leased reactive source can move
+the robot. The mapping result and the verified exit are independent.
 */
 class RoomExplorer : public rclcpp::Node
 {
@@ -50,10 +50,8 @@ class RoomExplorer : public rclcpp::Node
     using StampedPose = geometry_msgs::msg::PoseStamped;
     using Point = geometry_msgs::msg::Point;
 
-    enum class Stage {
-        IDLE, CLAIM, APPROACH, ENTER, OBSERVE, EXPLORE, SWEEP,
-        RETURN, EXIT, REPORT, CANCEL_WAIT, FAULT
-    };
+    enum class Stage { IDLE, CLAIM, APPROACH, ENTER, OBSERVE, EXPLORE, SWEEP,
+        RETURN, EXIT, REPORT, CANCEL_WAIT, FAULT };
     enum class Motion { MOVING, REACHED, STALLED };
 
     // Simulated seconds for motion and observation, monotonic seconds for lease/service expiry.
@@ -66,9 +64,8 @@ class RoomExplorer : public rclcpp::Node
     static constexpr double POSITION_TOLERANCE = 0.07;
     static constexpr double RETURN_LINE_TOLERANCE = 0.045;
     static constexpr double RETURN_LEG_LENGTH = 1.75;
-    static constexpr double ENTRY_VIEW_TRAVEL = 0.65;
     static constexpr double TRAVEL_SPEED = 0.12;
-    static constexpr double TURN_SPEED = 0.38;
+    static constexpr double TURN_SPEED = 0.55;
     static constexpr double EXIT_SPEED = 0.10;
     static constexpr double EXIT_TURN_SPEED = 0.35;
     static constexpr double EXIT_LOOKAHEAD = 0.50;
@@ -111,6 +108,7 @@ class RoomExplorer : public rclcpp::Node
     rclcpp_action::CancelResponse cancel_task(const std::shared_ptr<TaskHandle> goal);
     void accept_task(const std::shared_ptr<TaskHandle> goal);
     void map_callback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr message);
+    void local_map_callback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr message);
     void scan_callback(sensor_msgs::msg::LaserScan::ConstSharedPtr message);
     void lease_callback(squad_interfaces::msg::ControlLease::ConstSharedPtr message);
     void control_loop();
@@ -125,22 +123,15 @@ class RoomExplorer : public rclcpp::Node
     void start_observation();
     void observe(const StampedPose & pose, const Pose & odometry);
     void evaluate_room(const StampedPose & pose, const Pose & odometry);
-    bool start_entry_view(const Pose & pose, const Pose & odometry);
-    bool entry_strip_is_clear(double travel);
     bool exploration_progress_expired() const;
     void set_route(const std::vector<Point> & route, const Pose & pose, const Pose & odometry);
     bool target_matches_map(const Pose & pose, const Pose & odometry) const;
     void explore(const StampedPose & pose, const Pose & odometry);
     bool current_view_is_observed();
     void record_exploration_travel(const Point & position_in_map, const Point & position_in_odom);
-    void record_return_point(const Point & position_in_odom);
+    void record_return_point(const Point & position);
     void sweep();
-    Motion drive_to(
-        const Point & target,
-        const Pose & odometry,
-        bool allow_reverse,
-        const Pose * progress = nullptr
-    );
+    Motion drive_to(const Point & target, const Pose & odometry, const Pose * progress = nullptr);
     bool motion_stalled(const Pose & measured_pose);
     void publish_motion(double linear, double angular);
     void begin_return(const std::string & reason);
@@ -205,9 +196,9 @@ class RoomExplorer : public rclcpp::Node
     std::optional<std::chrono::steady_clock::time_point> door_observation_started_;
     int exit_rechecks_ = 0;
     bool reverse_exit_ = true;
-    // Encoder checkpoints survive a SLAM correction while we plan in map.
-    std::vector<Point> return_path_in_odom_;
-    std::optional<std::size_t> return_checkpoint_;
+    // Checkpoints record the actual outward exploration path in map. Return
+    // maneuvers do not append to it, so fallback cannot undo a recent detour.
+    std::vector<Point> return_path_;
     std::vector<Waypoint> route_;
     int return_plans_ = 0;
     int return_recoveries_ = 0;
@@ -228,6 +219,7 @@ class RoomExplorer : public rclcpp::Node
     explorer::ObservationPreferences observation_preferences_;
     Point last_travel_sample_in_odom_;
     double travel_sample_spacing_ = 0.30;
+    double local_map_stamp_ = -1.0;
     double last_map_stamp_ = -1.0;
     double floor_at_retry_ = 0.0;
     double largest_observed_floor_ = 0.0;
@@ -241,7 +233,6 @@ class RoomExplorer : public rclcpp::Node
     int failed_goals_ = 0;
     int maximum_failures_ = 6;
     bool swept_without_a_target_ = false;
-    bool entry_view_started_ = false;
     double clearance_ = 0.25;
     double passage_clearance_ = 0.25;
     double observation_seconds_ = 2.5;
@@ -271,6 +262,7 @@ class RoomExplorer : public rclcpp::Node
     rclcpp_action::Client<Navigate>::SharedPtr nav_client_;
     rclcpp::Client<squad_interfaces::srv::SetControl>::SharedPtr mode_client_;
     rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr map_subscription_;
+    rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr local_map_subscription_;
     rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_subscription_;
     rclcpp::Subscription<squad_interfaces::msg::ControlLease>::SharedPtr lease_subscription_;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_publisher_;
@@ -324,13 +316,18 @@ RoomExplorer::RoomExplorer()
         std::bind(&RoomExplorer::accept_task, this, std::placeholders::_1)
     );
 
-    // Keep other robots' displaced walls out of the room's planning grid:
+    // Both grid publishers retain their last revision. In the parallel profile,
+    // use the local grid's stamp as evidence that this explorer also updated its map.
     const auto map_qos = rclcpp::QoS(1).reliable().transient_local();
     map_subscription_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
-        require_local_map_ ? "local_map" : "/map",
-        map_qos,
-        std::bind(&RoomExplorer::map_callback, this, std::placeholders::_1)
+        "/map", map_qos, std::bind(&RoomExplorer::map_callback, this, std::placeholders::_1)
     );
+    if(require_local_map_) {
+        local_map_subscription_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
+            "local_map", map_qos,
+            std::bind(&RoomExplorer::local_map_callback, this, std::placeholders::_1)
+        );
+    }
     scan_subscription_ = create_subscription<sensor_msgs::msg::LaserScan>(
         "scan", rclcpp::SensorDataQoS(),
         std::bind(&RoomExplorer::scan_callback, this, std::placeholders::_1)
@@ -444,7 +441,6 @@ void RoomExplorer::accept_task(const std::shared_ptr<TaskHandle> goal)
     floor_at_progress_ = 0.0;
     coverage_at_progress_ = 0.0;
     swept_without_a_target_ = false;
-    entry_view_started_ = false;
     known_cells_ = 0;
     frontier_count_ = 0;
     observed_in_odom_.clear();
@@ -453,19 +449,17 @@ void RoomExplorer::accept_task(const std::shared_ptr<TaskHandle> goal)
     observation_preferences_.travelled_in_map.clear();
     observation_preferences_.recent_heading_in_map.reset();
     route_.clear();
-    return_path_in_odom_.clear();
-    return_checkpoint_.reset();
+    return_path_.clear();
     accepted_mode_.clear();
     reason_.clear();
     transition(Stage::CLAIM, "Room task accepted; entrance reserved");
 }
 
 
-// Accept the selected grid and express its origin in map for doorway and route calculations:
+// Validate structural grid metadata before accepting a revision for geometry analysis:
 void RoomExplorer::map_callback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr message)
 {
-    const std::string expected_frame = require_local_map_ ? robot_ + "/slam_map" : "map";
-    if(message->header.frame_id != expected_frame || message->info.width < 3 ||
+    if(message->header.frame_id != "map" || message->info.width < 3 ||
         message->info.height < 3 || !std::isfinite(message->info.resolution) ||
         message->info.resolution < 0.01 || message->data.size() !=
         std::size_t(message->info.width) * message->info.height ||
@@ -476,37 +470,18 @@ void RoomExplorer::map_callback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr mes
     if(!std::isfinite(origin.position.x) || !std::isfinite(origin.position.y) ||
         !std::isfinite(rotation.x) || !std::isfinite(rotation.y) ||
         !std::isfinite(rotation.z) || !std::isfinite(rotation.w)) return;
-    const double planar_norm = rotation.z * rotation.z + rotation.w * rotation.w;
     if(std::abs(rotation.x) > 1e-6 || std::abs(rotation.y) > 1e-6 ||
-        std::abs(planar_norm - 1.0) > 1e-6) return;
-    if(map_ && rclcpp::Time(message->header.stamp) < rclcpp::Time(map_->header.stamp)) return;
-    if(!require_local_map_) {
-        map_ = message;
-        return;
-    }
+        std::abs(rotation.z) > 1e-6 || std::abs(std::abs(rotation.w) - 1.0) > 1e-6) return;
+    map_ = message;
+}
 
-    try {
-        // The launch establishes a static map <- slam_map anchor. Compose it
-        // with the grid origin and keep the measured cells on their own lattice:
-        const auto anchor = buffer_.lookupTransform("map", expected_frame, tf2::TimePointZero);
-        const double heading = yaw(anchor.transform.rotation);
-        const double cosine = std::cos(heading);
-        const double sine = std::sin(heading);
-        auto registered_grid = std::make_shared<nav_msgs::msg::OccupancyGrid>(*message);
-        registered_grid->header.frame_id = "map";
-        auto & registered_origin = registered_grid->info.origin;
-        registered_origin.position.x = anchor.transform.translation.x +
-            cosine * origin.position.x - sine * origin.position.y;
-        registered_origin.position.y = anchor.transform.translation.y +
-            sine * origin.position.x + cosine * origin.position.y;
-        const double grid_yaw = heading + yaw(rotation);
-        registered_origin.orientation.z = std::sin(grid_yaw / 2.0);
-        registered_origin.orientation.w = std::cos(grid_yaw / 2.0);
-        map_ = std::move(registered_grid);
-    }
-    catch(const tf2::TransformException &) {
-        // The retained local grid can arrive before its static anchor at startup.
-    }
+
+// Track the assigned explorer's own SLAM revisions as well as the fused map:
+void RoomExplorer::local_map_callback(nav_msgs::msg::OccupancyGrid::ConstSharedPtr message)
+{
+    if(message->header.frame_id != robot_ + "/slam_map" || message->header.stamp.sec < 0 ||
+        message->header.stamp.nanosec >= 1000000000U || message->data.empty()) return;
+    local_map_stamp_ = rclcpp::Time(message->header.stamp).seconds();
 }
 
 
@@ -556,8 +531,6 @@ void RoomExplorer::control_loop()
         last_status_time_ = time;
     }
     if(!task_) return;
-
-    // The supervisor requires a heartbeat for as long as this action owns the robot:
     heartbeat_publisher_->publish(std_msgs::msg::Empty());
     const auto wall = std::chrono::steady_clock::now();
     const double stage_age = std::chrono::duration<double>(wall - stage_arrival_).count();
@@ -567,31 +540,23 @@ void RoomExplorer::control_loop()
         fault("SUPERVISOR_LOST");
         return;
     }
-
-    // Report the action result after the supervisor acknowledges release:
     if(stage_ == Stage::REPORT) {
         if(mode_ready("release")) {
             complete_action(true);
             transition(Stage::IDLE, "Release acknowledged; available for another room task");
         }
-        else if(stage_age > 5.0) {
-            fault("RELEASE_TIMEOUT");
-        }
+        else if(stage_age > 5.0) fault("RELEASE_TIMEOUT");
         return;
     }
 
-    // Use ROS time for acquisition age and wall time to catch a paused scan stream:
+    // Use ROS time for acquisition age and wall time to catch a paused scan stream.
     StampedPose pose;
     const double scan_arrival_age = std::chrono::duration<double>(wall - scan_arrival_).count();
     const double scan_age = time - scan_stamp_;
     const double map_age = map_ ? time - rclcpp::Time(map_->header.stamp).seconds() : -1.0;
-    const bool scan_current = scan_valid_ && scan_arrival_age < 0.8 &&
-        scan_age >= -0.1 && scan_age < 0.8;
-    const bool map_current = map_age >= -0.1 && map_age < MAP_TIMEOUT;
-    const bool sensors_ready = scan_current && map_current;
+    const bool sensors_ready = scan_valid_ && scan_arrival_age < 0.8 &&
+        scan_age >= -0.1 && scan_age < 0.8 && map_age >= -0.1 && map_age < MAP_TIMEOUT;
     const bool ready = map_ && sensors_ready && read_map_pose(pose);
-
-    // Start observation after a dispatcher handover, or use Nav2 to approach the room:
     if(stage_ == Stage::CLAIM) {
         if(stage_age > 45.0) {
             fault("READINESS_TIMEOUT");
@@ -600,15 +565,9 @@ void RoomExplorer::control_loop()
         const bool navigation_ready = entry_already_reached_ ||
             nav_client_->action_server_is_ready();
         if(ready && supervisor_ready && navigation_ready && mode_ready("task")) {
-            if(entry_already_reached_) {
-                start_exploration(pose);
-            }
-            else if(cancel_requested_) {
-                transition(Stage::CANCEL_WAIT, "Canceled before approach");
-            }
-            else {
-                navigate(assignment_.approach, Stage::APPROACH);
-            }
+            if(entry_already_reached_) start_exploration(pose);
+            else if(cancel_requested_) transition(Stage::CANCEL_WAIT, "Canceled before approach");
+            else navigate(assignment_.approach, Stage::APPROACH);
         }
         return;
     }
@@ -617,8 +576,8 @@ void RoomExplorer::control_loop()
         return;
     }
 
-    // Cancel Nav2 before moving reactively. A canceled ingress may leave the body
-    // in the doorway, so check its position before releasing the room:
+    // Cancel Nav2 before moving reactively. A canceled ingress can still have
+    // the body in the doorway, so clearing that passage remains mandatory.
     if(cancel_requested_ && stage_ != Stage::RETURN && stage_ != Stage::EXIT &&
         stage_ != Stage::CANCEL_WAIT) {
         publish_motion(0.0, 0.0);
@@ -631,12 +590,8 @@ void RoomExplorer::control_loop()
         }
         if(!nav_handle_ && !nav_pending_ && mode_ready("hold")) {
             reason_ = "DISPATCHER_REQUEST";
-            if(entered_) {
-                begin_return(reason_);
-            }
-            else if(doorway_depth(pose.pose.position) < -passage_clearance_) {
-                finish_task();
-            }
+            if(entered_) begin_return(reason_);
+            else if(doorway_depth(pose.pose.position) < -passage_clearance_) finish_task();
             else {
                 // Continue through the door using the same odometric exit check.
                 start_exploration(pose);
@@ -644,36 +599,24 @@ void RoomExplorer::control_loop()
         }
         return;
     }
-
-    // Each Nav2 leg ends in hold before the next owner can send a motion command:
     if(stage_ == Stage::APPROACH && nav_done_) {
-        if(!nav_success_) {
-            fault("APPROACH_FAILED");
-        }
-        else if(mode_ready("hold")) {
-            navigate(assignment_.entry, Stage::ENTER);
-        }
+        if(!nav_success_) fault("APPROACH_FAILED");
+        else if(mode_ready("hold")) navigate(assignment_.entry, Stage::ENTER);
         return;
     }
     if(stage_ == Stage::ENTER && nav_done_) {
-        if(!nav_success_) {
-            fault("ENTRY_FAILED");
-        }
-        else if(mode_ready("hold")) {
-            start_exploration(pose);
-        }
+        if(!nav_success_) fault("ENTRY_FAILED");
+        else if(mode_ready("hold")) start_exploration(pose);
         return;
     }
     if(stage_ == Stage::APPROACH || stage_ == Stage::ENTER) return;
 
-    // Match continuous encoder odometry to the map pose's timestamp before moving locally:
+    // Match continuous encoder odometry to the map pose's timestamp.
     Pose odometry;
     if(!read_odometry(rclcpp::Time(pose.header.stamp), odometry)) {
         fault("ODOMETRY_UNAVAILABLE");
         return;
     }
-
-    // Exploration uses simulated time. The exit deadline runs even if simulation pauses:
     const bool exploring = stage_ == Stage::OBSERVE || stage_ == Stage::EXPLORE ||
         stage_ == Stage::SWEEP;
     const double limit = assignment_.exploration_timeout > 0.0 ?
@@ -681,25 +624,13 @@ void RoomExplorer::control_loop()
     if(exploring && time - entered_time_ >= limit) {
         begin_return("TIME_LIMIT");
     }
-    else if(stage_ == Stage::OBSERVE) {
-        observe(pose, odometry);
-    }
-    else if(stage_ == Stage::EXPLORE) {
-        explore(pose, odometry);
-    }
-    else if(stage_ == Stage::SWEEP) {
-        sweep();
-    }
-    else if(stage_ == Stage::RETURN) {
-        follow_return_path(pose.pose, odometry);
-    }
+    else if(stage_ == Stage::OBSERVE) observe(pose, odometry);
+    else if(stage_ == Stage::EXPLORE) explore(pose, odometry);
+    else if(stage_ == Stage::SWEEP) sweep();
+    else if(stage_ == Stage::RETURN) follow_return_path(pose.pose, odometry);
     else if(stage_ == Stage::EXIT) {
-        if(stage_age > EXIT_WALL_TIMEOUT) {
-            fault("EXIT_TIMEOUT");
-        }
-        else {
-            cross_exit(pose.pose, odometry);
-        }
+        if(stage_age > EXIT_WALL_TIMEOUT) fault("EXIT_TIMEOUT");
+        else cross_exit(pose.pose, odometry);
     }
 }
 
@@ -862,7 +793,7 @@ void RoomExplorer::start_exploration(const StampedPose & pose)
         prepare_exit(pose.pose, odometry);
         return;
     }
-    return_path_in_odom_.push_back(odometry.position);
+    return_path_.push_back(position);
     observation_preferences_.travelled_in_map.push_back(position);
     last_travel_sample_in_odom_ = odometry.position;
     entered_ = true;
@@ -895,6 +826,8 @@ void RoomExplorer::observe(const StampedPose & pose, const Pose & odometry)
 
     const double map_stamp = rclcpp::Time(map_->header.stamp).seconds();
     if(map_stamp <= last_map_stamp_ || scan_stamp_ <= observation_start_) return;
+    if(require_local_map_ && (local_map_stamp_ <= observation_start_ ||
+        local_map_stamp_ > now().seconds() + 0.1)) return;
     last_map_stamp_ = map_stamp;
 
     // A stop after an interrupted leg also provides a real 360-degree view.
@@ -912,32 +845,17 @@ void RoomExplorer::observe(const StampedPose & pose, const Pose & odometry)
 // Check spatial completion or start the next reachable observation leg:
 void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry)
 {
-    if(!entry_view_started_ && require_local_map_ && start_entry_view(pose.pose, odometry)) {
-        return;
-    }
-
-    // Bound the measured interior on the planning grid by closing the assigned doorway:
     const explorer::RoomGeometry geometry(
-        *map_,
-        assignment_.threshold,
-        assignment_.doorway_width,
-        clearance_
+        *map_, assignment_.threshold, assignment_.doorway_width, clearance_
     );
     Point seed = entry_in_map_;
     auto analysis = geometry.analyze(seed);
-
     // The recorded entry pixel can become occupied or unknown after another
     // scan match. Try the robot's observed floor as the seed while odometry
-    // still places it inside, and apply the same jamb and containment checks:
+    // still places it inside, and apply the same jamb and containment checks.
     if(!analysis.seed_valid && odometric_doorway_depth(odometry.position) > clearance_) {
         seed = pose.pose.position;
         analysis = geometry.analyze(seed);
-    }
-    // A leak in the mapped wall cannot justify completion. Keep exploring the
-    // measured part of the room by excluding the corridor from the route search:
-    const bool leaked_to_corridor = analysis.reaches_corridor;
-    if(leaked_to_corridor) {
-        analysis = geometry.analyze(pose.pose.position, true);
     }
     frontier_count_ = analysis.frontiers.size();
     known_cells_ = analysis.known_cells;
@@ -946,19 +864,15 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     const double resolution = map_->info.resolution;
     const double floor_area = known_cells_ * resolution * resolution;
     const bool known_interior = analysis.seed_valid && !analysis.reaches_corridor;
-    if(known_interior) {
-        largest_observed_floor_ = std::max(largest_observed_floor_, floor_area);
-    }
+    if(known_interior) largest_observed_floor_ = std::max(largest_observed_floor_, floor_area);
     if(known_interior && floor_area >= floor_at_retry_ + RETRY_AREA_GAIN) {
         // A substantially larger region can open a new route around a blocked leg.
         floor_at_retry_ = floor_area;
         blocked_in_odom_.clear();
         failed_goals_ = 0;
     }
-
-    // Estimate coverage only after the grid contains both jambs and bounds the floor:
-    const bool bounded = known_interior && !leaked_to_corridor &&
-        !analysis.touches_extent && analysis.jambs_observed && floor_area >= MIN_ROOM_AREA;
+    const bool bounded = known_interior && !analysis.touches_extent && analysis.jambs_observed &&
+        floor_area >= MIN_ROOM_AREA;
     const bool closed = bounded && analysis.frontiers.empty();
     const auto coverage = bounded && !closed ? geometry.estimate_coverage(seed) : std::nullopt;
     // A SLAM revision can disconnect floor that the robot had already seen.
@@ -977,18 +891,13 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     if(gained_coverage) coverage_at_progress_ = room_fraction;
     if(gained_floor || gained_coverage) last_exploration_progress_ = now().seconds();
 
-    // Require the coverage target across consecutive map evaluations before declaring success:
     if(room_fraction >= minimum_coverage_) {
         unresolved_checks_ = 0;
         if(++stable_checks_ >= COMPLETION_MAPS) {
             mapping_status_ = "MAPPED";
             if(!closed) {
-                RCLCPP_INFO(
-                    get_logger(),
-                    "Estimated room coverage %.1f%% (%u frontiers)",
-                    100.0 * room_fraction,
-                    frontier_count_
-                );
+                RCLCPP_INFO(get_logger(), "Estimated room coverage %.1f%% (%u frontiers)",
+                    100.0 * room_fraction, frontier_count_);
             }
             begin_return(closed ? "NO_REACHABLE_FRONTIERS" : "COVERAGE_TARGET_REACHED");
         }
@@ -996,18 +905,14 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     }
     stable_checks_ = 0;
     if(exploration_progress_expired()) {
-        RCLCPP_INFO(
-            get_logger(),
-            "No material mapping gain for %.0f s at %.2f m² observed floor",
-            now().seconds() - last_exploration_progress_,
-            floor_area
-        );
+        RCLCPP_INFO(get_logger(), "No material mapping gain for %.0f s at %.2f m² observed floor",
+            now().seconds() - last_exploration_progress_, floor_area);
         begin_return("NO_MAPPING_PROGRESS");
         return;
     }
 
-    // Project measured stops from continuous odometry into the current map frame.
-    // This keeps them aligned to the robot after a SLAM correction:
+    // Keep measured stops in continuous odometry. Project them with the same
+    // transform as this planning cycle so a SLAM correction does not erase them.
     std::vector<Point> observed;
     std::vector<Point> blocked;
     for(const auto & point : observed_in_odom_) {
@@ -1018,15 +923,8 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     }
     explorer::ObservationPlan plan;
     if(known_interior && !analysis.frontiers.empty()) {
-        // Exploratory legs drive forward. Score the first segment against the
-        // current body heading, which may differ from the previous path's direction:
-        observation_preferences_.recent_heading_in_map = yaw(pose.pose.orientation);
         plan = geometry.plan_observation(
-            analysis,
-            pose.pose.position,
-            observed,
-            blocked,
-            observation_preferences_
+            analysis, pose.pose.position, observed, blocked, observation_preferences_
         );
     }
     if(!plan.waypoints.empty()) {
@@ -1039,8 +937,6 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
             std::to_string(plan.waypoints.size()) + " segments");
         return;
     }
-
-    // Give unresolved frontiers one protected sweep before returning without a route:
     if(++unresolved_checks_ >= UNRESOLVED_MAPS) {
         const bool new_scan_may_help = (known_interior && !analysis.frontiers.empty()) ||
             (!analysis.seed_valid && odometric_doorway_depth(odometry.position) > clearance_);
@@ -1053,88 +949,14 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
             transition(Stage::SWEEP, "Acquiring a new scan before retrying unresolved frontiers");
         }
         else {
-            if(!known_interior || leaked_to_corridor || analysis.touches_extent) {
-                RCLCPP_WARN(
-                    get_logger(),
-                    "Room region uncertain: seed_valid=%d corridor=%d edge=%d",
-                    analysis.seed_valid,
-                    leaked_to_corridor,
-                    analysis.touches_extent
-                );
+            if(!known_interior || analysis.touches_extent) {
+                RCLCPP_WARN(get_logger(), "Room region uncertain: seed_valid=%d corridor=%d edge=%d",
+                    analysis.seed_valid, analysis.reaches_corridor, analysis.touches_extent);
             }
-            begin_return(!leaked_to_corridor && known_interior && !analysis.frontiers.empty() ?
+            begin_return(known_interior && !analysis.frontiers.empty() ?
                 "UNRESOLVED_FRONTIERS" : "REGION_UNCERTAIN");
         }
     }
-}
-
-
-// Walk straight into the room for the first useful view when the LiDAR sees the strip:
-bool RoomExplorer::start_entry_view(const Pose & pose, const Pose & odometry)
-{
-    const double depth = odometric_doorway_depth(odometry.position);
-    const double heading = yaw(odometry.orientation);
-    const double heading_error = std::remainder(
-        heading - inward_yaw_in_odom_,
-        2.0 * std::acos(-1.0)
-    );
-    if(depth < clearance_ || depth >= 0.80 || std::abs(heading_error) > 0.35 ||
-        !entry_strip_is_clear(ENTRY_VIEW_TRAVEL)) {
-        return false;
-    }
-
-    Point target_in_odom = odometry.position;
-    target_in_odom.x += ENTRY_VIEW_TRAVEL * std::cos(heading);
-    target_in_odom.y += ENTRY_VIEW_TRAVEL * std::sin(heading);
-    set_route({project_point(target_in_odom, odometry, pose)}, pose, odometry);
-    unknown_in_current_view_.clear();
-    entry_view_started_ = true;
-    transition(Stage::EXPLORE, "Following a forward strip observed by LiDAR");
-    return true;
-}
-
-
-// Verify the footprint-wide forward strip in the laser scan's base frame:
-bool RoomExplorer::entry_strip_is_clear(double travel)
-{
-    const double scan_age = now().seconds() - scan_stamp_;
-    if(!scan_ || scan_age < 0.0 || scan_age > 0.25) return false;
-    geometry_msgs::msg::TransformStamped mount;
-    try {
-        mount = buffer_.lookupTransform(
-            robot_ + "/base_footprint", scan_->header.frame_id, rclcpp::Time(scan_->header.stamp)
-        );
-    }
-    catch(const tf2::TransformException &) {
-        return false;
-    }
-
-    const auto & sensor = mount.transform.translation;
-    const double mount_yaw = yaw(mount.transform.rotation);
-    const double far_edge = travel + clearance_;
-    if(!std::isfinite(sensor.x) || !std::isfinite(sensor.y) ||
-        !std::isfinite(mount_yaw) || sensor.x >= far_edge) return false;
-    std::array<bool, 5> observed{};
-    for(std::size_t index = 0; index < scan_->ranges.size(); ++index) {
-        const double range = scan_->ranges[index];
-        const bool hit = std::isfinite(range);
-        const double measured = hit ? range : scan_->range_max;
-        const double angle = mount_yaw + scan_->angle_min + index * scan_->angle_increment;
-        const double x = sensor.x + measured * std::cos(angle);
-        const double y = sensor.y + measured * std::sin(angle);
-        // Reject a return inside the swept strip. A no-return ray measures
-        // clearance only as far as the scanner's declared range:
-        if(hit && x >= 0.0 && x <= far_edge && std::abs(y) <= clearance_) return false;
-        if(x < far_edge) continue;
-
-        // Sample the far edge across its width so a single clear ray is insufficient:
-        const double fraction = (far_edge - sensor.x) / (x - sensor.x);
-        const double far_y = sensor.y + fraction * (y - sensor.y);
-        if(std::abs(far_y) > clearance_) continue;
-        const double relative = (far_y + clearance_) / (2.0 * clearance_);
-        observed[std::min(4, static_cast<int>(relative * observed.size()))] = true;
-    }
-    return std::all_of(observed.begin(), observed.end(), [](bool visible) { return visible; });
 }
 
 
@@ -1186,7 +1008,7 @@ void RoomExplorer::explore(const StampedPose & pose, const Pose & odometry)
         start_observation();
         return;
     }
-    const Motion motion = drive_to(route_.back().odom, odometry, false);
+    const Motion motion = drive_to(route_.back().odom, odometry);
     if(motion == Motion::MOVING) return;
 
     // A failed waypoint blocks its neighbourhood in the next route search.
@@ -1234,28 +1056,23 @@ void RoomExplorer::record_exploration_travel(
     if(distance(position_in_odom, last_travel_sample_in_odom_) < travel_sample_spacing_ ||
         distance(position_in_map, previous) < travel_sample_spacing_) return;
 
+    const double dx = position_in_map.x - previous.x;
+    const double dy = position_in_map.y - previous.y;
+    observation_preferences_.recent_heading_in_map = std::atan2(dy, dx);
     travelled.push_back(position_in_map);
     last_travel_sample_in_odom_ = position_in_odom;
-    record_return_point(position_in_odom);
+    record_return_point(position_in_map);
 }
 
 
 // Keep the route home short when exploration physically rejoins a checkpoint:
-void RoomExplorer::record_return_point(const Point & position_in_odom)
+void RoomExplorer::record_return_point(const Point & position)
 {
-    const auto revisited = std::find_if(
-        return_path_in_odom_.begin(),
-        return_path_in_odom_.end(),
-        [&](const Point & previous) {
-            return distance(position_in_odom, previous) <= RETURN_LINE_TOLERANCE;
-        }
-    );
-    if(revisited != return_path_in_odom_.end()) {
-        return_path_in_odom_.erase(revisited + 1, return_path_in_odom_.end());
-    }
-    else {
-        return_path_in_odom_.push_back(position_in_odom);
-    }
+    const auto revisited = std::find_if(return_path_.begin(), return_path_.end(), [&](const auto & p) {
+        return distance(position, p) <= RETURN_LINE_TOLERANCE;
+    });
+    if(revisited != return_path_.end()) return_path_.erase(revisited + 1, return_path_.end());
+    else return_path_.push_back(position);
 }
 
 
@@ -1268,11 +1085,10 @@ void RoomExplorer::sweep()
 }
 
 
-// Follow a verified segment forward, allowing reverse on the way back:
+// Use the smaller turn along each verified segment, including the return:
 RoomExplorer::Motion RoomExplorer::drive_to(
     const Point & target,
     const Pose & odometry,
-    bool allow_reverse,
     const Pose * progress
 )
 {
@@ -1292,7 +1108,7 @@ RoomExplorer::Motion RoomExplorer::drive_to(
     // reverse along it without a full turn next to an obstacle. Keep the
     // chosen drive direction until this waypoint is reached.
     if(motion_started_ < 0.0) {
-        reverse_leg_ = allow_reverse && std::abs(forward_error) > pi / 2.0;
+        reverse_leg_ = std::abs(forward_error) > pi / 2.0;
     }
     if(motion_stalled(progress ? *progress : odometry)) {
         publish_motion(0.0, 0.0);
@@ -1301,10 +1117,9 @@ RoomExplorer::Motion RoomExplorer::drive_to(
 
     const double error = reverse_leg_ ? std::remainder(forward_error + pi, 2.0 * pi) : forward_error;
     const double angular = std::clamp(1.7 * error, -TURN_SPEED, TURN_SPEED);
-    // Blend translation in below 0.20 rad so tiny heading corrections do not
-    // switch repeatedly between a stopped turn and full forward speed:
-    const double alignment = std::clamp((0.20 - std::abs(error)) / 0.12, 0.0, 1.0);
-    const double linear = alignment * std::clamp(0.6 * remaining, 0.04, TRAVEL_SPEED);
+    // Tight alignment keeps the swept path close to the line checked on the grid.
+    const double linear = std::abs(error) <= 0.16 ?
+        std::clamp(0.6 * remaining, 0.04, TRAVEL_SPEED) : 0.0;
     publish_motion(reverse_leg_ ? -linear : linear, angular);
     return Motion::MOVING;
 }
@@ -1352,7 +1167,6 @@ void RoomExplorer::begin_return(const std::string & reason)
     return_plans_ = 0;
     return_recoveries_ = 0;
     return_recovery_.reset();
-    return_checkpoint_.reset();
     door_observation_started_.reset();
     blocked_in_odom_.clear();
     retracing_ = false;
@@ -1399,7 +1213,7 @@ void RoomExplorer::follow_return_path(const Pose & pose, const Pose & odometry)
     // Steer from the current map pose. The saved odometric target above
     // still bounds changes large enough to invalidate the planned segment.
     const Point target = project_point(route_.back().map, pose, odometry);
-    const Motion motion = drive_to(target, odometry, true, &pose);
+    const Motion motion = drive_to(target, odometry, &pose);
     if(motion == Motion::MOVING) return;
     if(motion == Motion::STALLED) {
         blocked_in_odom_.push_back(target);
@@ -1416,64 +1230,48 @@ void RoomExplorer::follow_return_path(const Pose & pose, const Pose & odometry)
 }
 
 
-// Plan to a reachable point on the doorway axis within the exit staging range:
+// Approach the observed doorway from its centre in the shared map.
 void RoomExplorer::plan_return(const Pose & pose, const Pose & odometry)
 {
     if(return_plans_ >= RETURN_PLANS) return;
     ++return_plans_;
     const double inward = yaw(assignment_.threshold.pose.orientation);
+    Point staging = assignment_.threshold.pose.position;
+    staging.x += EXIT_STAGING_DEPTH * std::cos(inward);
+    staging.y += EXIT_STAGING_DEPTH * std::sin(inward);
     const explorer::RoomGeometry geometry(
         *map_, assignment_.threshold, assignment_.doorway_width, clearance_
     );
     auto analysis = geometry.analyze(pose.position);
     if(!analysis.seed_valid) analysis = geometry.analyze(entry_in_map_);
-    if(analysis.reaches_corridor) analysis = geometry.analyze(pose.position, true);
     std::vector<Point> blocked;
-    for(const auto & point : blocked_in_odom_) {
-        blocked.push_back(project_point(point, odometry, pose));
-    }
-
-    // A fringe of unknown or occupied cells can isolate one staging point.
-    // Try nearby depths that satisfy the same measured exit handover:
-    for(const double offset : {0.0, 0.10, 0.20, -0.10}) {
-        const double depth = EXIT_STAGING_DEPTH + offset;
-        if(depth < clearance_ || depth > EXIT_STAGING_DEPTH + clearance_) continue;
-        Point staging = assignment_.threshold.pose.position;
-        staging.x += depth * std::cos(inward);
-        staging.y += depth * std::sin(inward);
-        const auto route = geometry.plan_return(analysis, pose.position, staging, blocked);
-        if(!route.empty()) {
-            set_route(route, pose, odometry);
-            return;
-        }
-    }
+    for(const auto & point : blocked_in_odom_) blocked.push_back(project_point(point, odometry, pose));
+    const auto route = geometry.plan_return(analysis, pose.position, staging, blocked);
+    if(!route.empty()) set_route(route, pose, odometry);
 }
 
 
 // Rejoin the exploration trace, then retry the direct route to the door:
 void RoomExplorer::follow_return_trace(const Pose & pose, const Pose & odometry)
 {
-    if(!return_checkpoint_ && !select_return_checkpoint(pose, odometry)) {
+    if(motion_started_ < 0.0 && !select_return_checkpoint(pose, odometry)) {
         if(!start_return_recovery(pose, odometry) && !wait_for_exit_observation(pose)) {
             fault("RETURN_BLOCKED");
         }
         return;
     }
-    const Point target = return_path_in_odom_[*return_checkpoint_];
-    const Motion motion = drive_to(target, odometry, true, &pose);
+    const Point target = project_point(return_path_.back(), pose, odometry);
+    const Motion motion = drive_to(target, odometry, &pose);
     if(!task_ || motion == Motion::MOVING) return;
     if(motion == Motion::STALLED) {
         blocked_in_odom_.push_back(target);
-        return_checkpoint_.reset();
         motion_started_ = -1.0;
         if(!start_return_recovery(pose, odometry) && !wait_for_exit_observation(pose)) {
             fault("RETURN_BLOCKED");
         }
     }
     else {
-        // Commit the connection after reaching its encoder checkpoint:
-        return_path_in_odom_.resize(*return_checkpoint_);
-        return_checkpoint_.reset();
+        return_path_.pop_back();
         return_plans_ = 0;
         retracing_ = false;
         motion_started_ = -1.0;
@@ -1487,17 +1285,17 @@ bool RoomExplorer::select_return_checkpoint(const Pose & pose, const Pose & odom
     const explorer::RoomGeometry geometry(
         *map_, assignment_.threshold, assignment_.doorway_width, clearance_
     );
-    for(std::size_t index = 0; index < return_path_in_odom_.size(); ++index) {
-        const auto & checkpoint = return_path_in_odom_[index];
-        const double length = distance(odometry.position, checkpoint);
+    for(std::size_t index = 0; index < return_path_.size(); ++index) {
+        const auto & checkpoint = return_path_[index];
+        const double length = distance(pose.position, checkpoint);
         if(length <= POSITION_TOLERANCE || length > RETURN_LEG_LENGTH) continue;
+        const Point target = project_point(checkpoint, pose, odometry);
         const auto blocked = [&](const Point & previous) {
-            return distance(previous, checkpoint) < clearance_;
+            return distance(previous, target) < clearance_;
         };
-        const auto checkpoint_in_map = project_point(checkpoint, odometry, pose);
         if(std::any_of(blocked_in_odom_.begin(), blocked_in_odom_.end(), blocked) ||
-            !geometry.return_segment_is_clear(pose.position, checkpoint_in_map)) continue;
-        return_checkpoint_ = index;
+            !geometry.return_segment_is_clear(pose.position, checkpoint)) continue;
+        return_path_.resize(index + 1);
         RCLCPP_INFO(get_logger(), "Returning via a measured checkpoint %.2f m away", length);
         return true;
     }
@@ -1570,7 +1368,7 @@ bool RoomExplorer::try_start_exit(const Pose & pose, const Pose & odometry)
 }
 
 
-// Use the map to search for the doorway and measure it independently in odom:
+// Use the map to search for the doorway and measure it independently in odom.
 std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
     const Point & center,
     double inward
@@ -1578,28 +1376,20 @@ std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
 {
     const double scan_age = now().seconds() - scan_stamp_;
     if(!scan_ || scan_age < 0.0 || scan_age > 0.35) return std::nullopt;
-
-    // Get the laser pose in encoder odometry at the time the rays were acquired:
     geometry_msgs::msg::TransformStamped sensor;
     try {
-        sensor = buffer_.lookupTransform(
-            robot_ + "/odom",
-            scan_->header.frame_id,
-            rclcpp::Time(scan_->header.stamp)
-        );
+        sensor = buffer_.lookupTransform(robot_ + "/odom", scan_->header.frame_id,
+            rclcpp::Time(scan_->header.stamp));
     }
     catch(const tf2::TransformException &) {
         return std::nullopt;
     }
 
-    // In the doorway frame, depth increases into the room and lateral is along the wall:
     const auto & position = sensor.transform.translation;
     const double cosine = std::cos(inward);
     const double sine = std::sin(inward);
-    const double dx = position.x - center.x;
-    const double dy = position.y - center.y;
-    const double sensor_depth = dx * cosine + dy * sine;
-    const double sensor_lateral = -dx * sine + dy * cosine;
+    const double sensor_depth = (position.x - center.x) * cosine + (position.y - center.y) * sine;
+    const double sensor_lateral = -(position.x - center.x) * sine + (position.y - center.y) * cosine;
     const double sensor_heading = yaw(sensor.transform.rotation) - inward;
     const double expected_half_width = assignment_.doorway_width / 2.0;
     constexpr double jamb_search = 0.28;  // Metres around the expected left and right edges.
@@ -1615,18 +1405,15 @@ std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
     std::vector<RayEnd> left_jambs;
     std::vector<RayEnd> right_jambs;
 
-    // Express each ray endpoint in the doorway frame. Keep rays without a return
-    // for the clearance check, and collect jamb candidates from wall hits only:
+    // Collect the wall returns near the two expected edges. A jamb has depth,
+    // so the two points closest to the centre may lie on different faces.
     for(std::size_t index = 0; index < scan_->ranges.size(); ++index) {
         const double range = scan_->ranges[index];
         const bool hit = std::isfinite(range);
         const double length = hit ? range : scan_->range_max;
         const double bearing = sensor_heading + scan_->angle_min + index * scan_->angle_increment;
-        const RayEnd end{
-            sensor_depth + length * std::cos(bearing),
-            sensor_lateral + length * std::sin(bearing),
-            hit
-        };
+        const RayEnd end{sensor_depth + length * std::cos(bearing),
+            sensor_lateral + length * std::sin(bearing), hit};
         rays.push_back(end);
         const double lateral_distance = std::abs(end.lateral);
         if(!hit || std::abs(end.depth) > EXIT_DOOR_SEARCH_DEPTH ||
@@ -1637,8 +1424,8 @@ std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
         jambs.push_back(end);
     }
 
-    // A jamb has depth. Pair returns from the same wall face, favoring the expected
-    // width and center, and use the more outward of the two for the crossing check:
+    // Match opposite returns on the same wall. Prefer the expected width
+    // and opening centre. Use the more outward return for clearance checks.
     double best_error = std::numeric_limits<double>::infinity();
     double door_depth = 0.0;
     double door_lateral = 0.0;
@@ -1663,8 +1450,8 @@ std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
     }
     if(!std::isfinite(best_error)) return std::nullopt;
 
-    // Project rays onto a plane past the door in the viewing direction. The three
-    // sectors confirm clearance across the strip even when the scanner is at the jambs:
+    // Confirm an open strip beyond the doorway, looking from either side.
+    // The far plane exposes the whole strip even with the scanner at the jambs.
     const double across = sensor_depth >= door_depth ? -1.0 : 1.0;
     const double strip_distance = std::abs(door_depth - sensor_depth) +
         passage_clearance_ + POSITION_TOLERANCE;
@@ -1686,7 +1473,6 @@ std::optional<RoomExplorer::Point> RoomExplorer::observe_exit_door(
     }
     if(!strip_observed[0] || !strip_observed[1] || !strip_observed[2]) return std::nullopt;
 
-    // Rotate the observed midpoint back from the doorway frame into odometry:
     Point door = center;
     door.x += door_depth * cosine - door_lateral * sine;
     door.y += door_depth * sine + door_lateral * cosine;
@@ -1757,7 +1543,6 @@ bool RoomExplorer::start_return_recovery(const Pose & pose, const Pose & odometr
 }
 
 
-// Move straight by the measured encoder distance, then resume route planning:
 void RoomExplorer::recover_return(const Pose & odometry)
 {
     const auto & recovery = *return_recovery_;
@@ -1819,8 +1604,6 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
         recheck_exit(pose, odometry);
         return;
     }
-
-    // Resolve the position along and across the frozen steering line in encoder odometry:
     const double dx = odometry.position.x - exit_center_in_odom_.x;
     const double dy = odometry.position.y - exit_center_in_odom_.y;
     const double cosine = std::cos(exit_yaw_in_odom_);
@@ -1828,8 +1611,6 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
     const double depth = odometric_doorway_depth(odometry.position);
     const double aligned_depth = dx * cosine + dy * sine;
     const double lateral = -dx * sine + dy * cosine;
-
-    // Repeat the projection in map. Its pose can change when the next scan is matched:
     const double map_dx = pose.position.x - exit_center_in_map_.x;
     const double map_dy = pose.position.y - exit_center_in_map_.y;
     const double map_cosine = std::cos(exit_yaw_in_map_);
@@ -1839,7 +1620,8 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
 
     // Compare the same frozen line in both frames. The separate encoder
     // doorway measured at ingress still participates in clearance below.
-    const double frame_disagreement = std::hypot(map_depth - aligned_depth, map_lateral - lateral);
+    const double frame_disagreement = std::hypot(map_depth - aligned_depth,
+        map_lateral - lateral);
     if(frame_disagreement > clearance_) {
         if(exit_rechecks_ >= MAX_EXIT_RECHECKS) {
             fault("EXIT_LOCALIZATION_INCONSISTENT");
@@ -1847,15 +1629,11 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
         }
         publish_motion(0.0, 0.0);
         ++exit_rechecks_;
-        exit_recheck_ = ExitRecheck{
-            std::chrono::steady_clock::now(),
-            now().seconds() + EXIT_SETTLE_SECONDS
-        };
-        RCLCPP_INFO(
-            get_logger(),
+        exit_recheck_ = ExitRecheck{std::chrono::steady_clock::now(),
+            now().seconds() + EXIT_SETTLE_SECONDS};
+        RCLCPP_INFO(get_logger(),
             "Exit paused for doorway recheck after a %.2f m localization change",
-            frame_disagreement
-        );
+            frame_disagreement);
         return;
     }
 
@@ -1868,7 +1646,6 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
         if(mode_ready("hold")) finish_task();
         return;
     }
-
     // Give normal alignment uncertainty room to clear the threshold while
     // bounding travel toward the opposite wall of the corridor.
     if(aligned_depth <= target_depth - clearance_) {
@@ -1886,20 +1663,17 @@ void RoomExplorer::cross_exit(const Pose & pose, const Pose & odometry)
         if(entered_ && aligned_depth > clearance_ && start_return_recovery(pose, odometry)) {
             transition(Stage::RETURN, "Exit blocked on the room side; retrying from clear floor");
         }
-        else {
-            fault("EXIT_BLOCKED");
-        }
+        else fault("EXIT_BLOCKED");
         return;
     }
 
-    // Aim toward the frozen centerline at the lookahead distance. Use the end of the
-    // robot already facing the opening and submit the command to the directional LiDAR gate:
+    // Use the end of the robot already facing the opening. Both directions
+    // follow the same centerline and pass through the directional LiDAR gate.
     const double correction = std::clamp(std::atan2(lateral, EXIT_LOOKAHEAD), -0.32, 0.32);
     const double pi = std::acos(-1.0);
     const double desired_heading = exit_yaw_in_odom_ + correction + (reverse_exit_ ? 0.0 : pi);
     const double error = std::remainder(
-        desired_heading - yaw(odometry.orientation),
-        2.0 * pi
+        desired_heading - yaw(odometry.orientation), 2.0 * pi
     );
     const double angular = std::clamp(1.5 * error, -EXIT_TURN_SPEED, EXIT_TURN_SPEED);
     const double speed = reverse_exit_ ? -EXIT_SPEED : EXIT_SPEED;
