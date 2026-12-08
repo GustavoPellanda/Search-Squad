@@ -12,9 +12,15 @@ The fuzzy control system uses the detected walls to guide the Scout through the 
 
 The Scout can also detect a wall in front of it. The perception node looks for wall segments ahead that run across most of the corridor. When it finds them, it checks whether the corridor continues to one side. It looks for walls that form a new stretch of corridor and uses repeated LiDAR scans to check that the passage between them is clear. If it confirms a bend, the Scout moves to the point where the two centerlines meet, stops, rotates in place and continues once it detects the walls of the new corridor. If it reaches its stopping distance without finding a bend, it stops and checks whether the wall ahead is still visible before confirming the end of the corridor.
 
-Besides following the corridor and steering through bends, the Scout can detect entrances to rooms. A gap between measured wall segments is a candidate. The entrance detector confirms it when LiDAR rays pass through the gap and the Scout observes it from different positions. It then transforms the center of the entrance into map coordinates and publishes it as an (x, y) position. The entrances appear as markers over the shared map of the corridor. The dispatcher uses these entrance positions to assign destinations to the Explorers. {Package: Scout}
+Besides following the corridor and steering through bends, the Scout can detect entrances to rooms. A gap between measured wall segments is a candidate. The entrance detector confirms it when LiDAR rays pass through the gap and the Scout observes it from different positions. It then transforms the center of the entrance into map coordinates and publishes it as an (x, y) position. The entrances appear as markers over the shared map of the corridor. {Package: Scout}
 
+The dispatcher uses the entrance positions marked on the map to assign destinations to the Explorers. It keeps the entrances in the order in which the Scout finds them. When an Explorer is ready, the dispatcher reserves the next available entrance for it, so the other Explorer can take a different room. It sends a goal in front of the door and then another just inside it. Nav2 plans the route to each goal, and the robot's velocity commands pass through the safety system before they reach the wheels. {Package: Dispatcher}
 
+Once inside, the Explorer moves a little farther into the room, holds its position to collect LiDAR readings and reverses out through the same door. When it confirms that it has returned to the corridor and left the doorway clear, the dispatcher can send it to another room. {Package: Explorer}
+
+Each robot builds its own map from its LiDAR readings, and the application combines these maps into a shared map. {Package: Shared Mapping}
+
+The mission finishes once the Scout reaches the end of the corridor and the Explorers have visited all the expected rooms and cleared their doorways. At that point, if the graphical view is enabled, the application shows each robot's map alongside the shared map. {Package: Mission}
 
 
 
@@ -94,7 +100,40 @@ Back wall: `terminal_wall_evidence()` looks for approximately perpendicular segm
 
 ### corridor_follower node:
 
+- Subscribes to `/scout/corridor_steering` (`squad_interfaces/msg/FuzzySteering`) for the turn rate and the corridor observation that produced it.
+- Subscribes to `/scout/odom` (`nav_msgs/msg/Odometry`) for the robot's pose and measured velocity. The `/scout/set_corridor_enabled` service can start or stop following.
+
+When following the corridor, the node checks that the fuzzy result, the original observation and the odometry are recent and usable. It takes the angular velocity from the fuzzy result and calculates the forward velocity separately. It starts with the configured forward speed and reduces it based on the space ahead, the lateral and heading errors, the confidence in the wall estimate and how hard the Scout needs to turn. It uses the strongest reduction and limits how quickly both velocity commands can change.
+
+If the observation shows a confirmed bend, the follower uses TF at the time of the scan to put the point where the two corridor axes meet into `scout/odom`. It approaches that point, waits for the robot to stop and rotates in place toward the new corridor. It resumes fuzzy following once the Scout is aligned and both walls of the new corridor have been measured. If the Scout reaches the stopping distance with no confirmed bend, it stops. It only confirms the end of the corridor if the transverse wall remains visible across several observations and odometry shows that the robot is stationary.
+
+- Publishes `/scout/cmd_vel_corridor` (`geometry_msgs/msg/Twist`). The command goes through the command gate and Collision Monitor before it reaches the wheels.
+- Publishes following, turning and stopping events on `/fleet/events` (`squad_interfaces/msg/RobotEvent`).
+
 ### fuzzy_steering node:
+
+- Subscribes to `/scout/corridor_observation` (`squad_interfaces/msg/CorridorObservation`).
+
+The fuzzy system uses two variables from the Perception package to decide how fast the Scout should turn. The lateral error measures how far the Scout is from the centerline. It is positive when the Scout is to the left of the center. The heading error measures the difference between the Scout's heading and the corridor's direction. It is positive when the Scout points to the left of that direction. The Scout can be left of the center and already point to the right, so both errors matter when deciding how much to turn.
+
+First, the node divides the lateral error by 0.35 m and the heading error by 0.524 rad, then clips both values to the range from -1 to 1. It calculates how much each normalized error belongs to five overlapping sets.
+
+| Set | Meaning | Center |
+| --- | --- | --- |
+| `NB` | Negative big | -1 |
+| `NS` | Negative small | -0.5 |
+| `ZE` | Near zero | 0 |
+| `PS` | Positive small | 0.5 |
+| `PB` | Positive big | 1 |
+
+Each set has a triangular membership function. The membership is 1 at its center and decreases to 0 over a distance of 0.5. For example, a normalized error of 0.25 belongs to both `ZE` and `PS` with a membership of 0.5 in each.
+
+The lateral and heading sets are combined to form 25 rules in `corridor_following.yaml`. Each rule suggests a fixed turn value for one combination. If the Scout is slightly left of the center (`PS`) and aligned with the corridor (`ZE`), the rule suggests -0.35, a turn to the right. If it is slightly left (`PS`) and already pointing slightly right (`NS`), the rule suggests zero. The weight of each rule is the product of the two memberships. The node takes the weighted average of the suggested values and multiplies it by 0.60 rad/s to get the turn rate. This gives a continuous range from a strong right turn through zero correction to a strong left turn. This is a zero-order Sugeno controller because each rule suggests a constant value.
+
+For example, a Scout that is 8.75 cm left of the center and aligned with the corridor has a normalized lateral error of 0.25 and a heading error of zero. Two rules contribute equally. The `ZE` lateral rule suggests 0 and the `PS` lateral rule suggests -0.35, both with heading `ZE`. The average is -0.175, which gives -0.105 rad/s, a gentle turn to the right.
+
+- Publishes `/scout/corridor_steering` (`squad_interfaces/msg/FuzzySteering`) with the angular velocity, a validity flag and the original observation. Keeping the original scan timestamp lets the follower check the age of the geometry used to calculate the turn.
+
 
 ### entrance_detector node:
 
@@ -118,6 +157,28 @@ The Scout publishes:
 # Dispatcher package:
 
 ### entrance_dispatcher node:
+
+The entrance dispatcher assigns the rooms found by the Scout to the Explorers. It sends each robot a goal in front of the door, then another goal inside the room. Once the robot enters, it sends the task to the room explorer.
+
+- Subscribes to `/fleet/entrances` (`squad_interfaces/msg/EntranceArray`). Each update contains the list of confirmed entrances. An entrance has an ID, a center in `map`, a direction pointing into the room and a width.
+- Subscribes to each Explorer's `nav2/global_costmap/costmap` (`nav_msgs/msg/OccupancyGrid`) to check possible entry points. It also reads `/fleet/events` (`squad_interfaces/msg/RobotEvent`) to know when the navigation supervisor is ready for another task and when the Scout has finished.
+
+The dispatcher keeps the rooms in the order in which the entrances first appeared. While a room is pending, it uses the latest pose published for that entrance. If the entrance disappears from an update, the room keeps its place in the queue and waits for a valid pose to appear again.
+
+The dispatcher checks the Explorers in the order given by `entrance_dispatch.yaml`, with `explorer_1` before `explorer_2`. An Explorer can take a room if it is available, its Nav2 is active, its navigation action is ready and it has a recent transform from its base to `map`. It gets the first pending room with a valid entrance pose. If both Explorers are ready and two doors are waiting, Explorer 1 takes the first and Explorer 2 takes the second. A later door can go to whichever Explorer becomes available first.
+
+Before sending the first goal, the dispatcher reserves the room so the other robot cannot take it. It keeps the doorway geometry used for that visit and creates a task ID by joining the entrance ID and a fleet-wide visit number. For example, `entrance_2/3` identifies the third assignment made by the dispatcher and refers to entrance 2. The same ID follows the robot from the approach through the exit.
+
+The dispatcher sends the goals in this order:
+
+1. **Approach.** It takes the center of the doorway and moves the goal 0.55 m back toward the corridor, along the line that points into the room. The goal is a position and orientation in `map`, with the robot facing into the room. The dispatcher sends it through `/<explorer>/navigate_to_pose`. The navigation supervisor forwards the goal to Nav2, which calculates and follows the route.
+2. **Entry.** After the Explorer reaches the approach pose, the dispatcher waits for the supervisor to report `WAITING_FOR_TASK`. It looks for an observed, traversable point 0.40 m inside the room using that Explorer's global costmap. It tests the point aligned with the center of the door first, then tries small offsets along the wall while keeping a margin from the door edges. It sends the chosen pose through the same navigation action.
+3. **Room visit.** After the Explorer reaches the entry pose and the supervisor is ready again, the dispatcher sends `/<explorer>/explore_room`. The goal contains the task ID, the pose at the center of the doorway, the doorway width and the two poses used for the approach and entry. The room explorer runs the visit and returns through the same door.
+
+The dispatcher checks that each action response still belongs to the active visit and stage before updating them. A successful room action must also report `returned` and `passage_clear` before the dispatcher marks the room as visited and frees the Explorer to take another one. If the assignment fails, the room stays linked to that visit and the Explorer remains unavailable.
+
+- Publishes assignment and visit events on `/fleet/events`, with the robot name, task ID and stage.
+- Publishes `MISSION_FINISHED` on `/fleet/mission_result` when an expected room count is configured, the Scout has finished and all expected visits have confirmed exits. The mapping result can still be `PARTIAL` when the physical visits are complete.
 
 
 
