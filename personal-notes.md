@@ -15,6 +15,9 @@ The Scout can also detect a wall in front of it. The perception node looks for w
 Besides following the corridor and steering through bends, the Scout can detect entrances to rooms. A gap between measured wall segments is a candidate. The entrance detector confirms it when LiDAR rays pass through the gap and the Scout observes it from different positions. It then transforms the center of the entrance into map coordinates and publishes it as an (x, y) position. The entrances appear as markers over the shared map of the corridor. The dispatcher uses these entrance positions to assign destinations to the Explorers. {Package: Scout}
 
 
+
+
+
 # Lidar Safety package:
 
 ### safety_evaluator library:
@@ -24,6 +27,8 @@ The `SafetyEvaluator` checks if the robot can move and brake without hitting an 
 The evaluator represents the body and wheels as a rectangle. It predicts how that rectangle moves during the reaction time, which is the configured delay plus the age of the scan. After that, it reduces the linear and angular velocities independently at the configured deceleration rates until both reach zero. At each step it checks how close the LiDAR points would be to the rectangle in its predicted position and orientation. It does this for both the requested and measured motions. For example, if the robot is still moving forward when it receives a command to reverse, the evaluator also checks the space it needs to brake while going forward.
 
 The final decision can be `CLEAR`, `SLOW` or `STOP`. If the requested or measured motion brings the robot too close to an obstacle within the stop margin, the evaluator returns zero velocity. If the requested motion only brings it within the wider warning margin, it reduces both velocity components to 40% of the command by default, preserving the requested curvature, and checks the reduced motion again. If the path is clear, it returns the requested velocity as is. The `command_gate` takes the returned velocity and sends it to the Collision Monitor for the final check.
+
+
 
 # Perception package:
 
@@ -84,6 +89,7 @@ Door openings: `find_openings()` marks gaps between 0.60 and 2.00 m between meas
 Back wall: `terminal_wall_evidence()` looks for approximately perpendicular segments ahead of the robot. If aligned fragments cover more than 75% of the valid corridor width, they are marked as a back-wall candidate. This does not yet make the Scout stop or turn.
 
 
+
 # Scout Package:
 
 ### corridor_follower node:
@@ -106,3 +112,36 @@ The Scout publishes:
 
 - `/fleet/entrances`: ID, position, orientation, width, observation count and timestamp.
 - `/fleet/markers`: a line across the opening, an arrow pointing into the room, and text with the ID, coordinates and width, shown over the map in RViz.
+
+
+
+# Dispatcher package:
+
+### entrance_dispatcher node:
+
+
+
+
+# Navigation package:
+
+This package takes the velocity requested by a controller and checks if the robot can move safely before the command reaches the wheels. The dispatcher gives an Explorer a destination. Nav2 calculates the route and sends velocity commands while following it. The command gate receives those velocities.
+
+`protection.launch.py` starts a command gate and a Collision Monitor for each robot. The velocity goes from the controller to the command gate, then to the Collision Monitor, and finally to the wheel plugin in Gazebo. The topic names below are relative to each robot, so `scan` is `/scout/scan` for the Scout.
+
+### collision_monitor node:
+
+- Subscribes to `cmd_vel_guard_input` (`geometry_msgs/msg/Twist`) and `scan` (`sensor_msgs/msg/LaserScan`).
+- Publishes the final velocity on `cmd_vel` (`geometry_msgs/msg/Twist`) and the stop polygon on `stop_zone` for visualization.
+
+The `collision_monitor_runner` executable starts the Nav2 Collision Monitor, and the `protection_manager` activates it. The monitor checks if any LiDAR point falls inside a stop zone that covers the robot's body and wheels with a small extra margin. If it finds an obstacle in that zone, it sends zero velocity. Otherwise it passes the command through. The `timed_diff_drive` plugin receives the final `cmd_vel` and applies it to the wheels.
+
+### command_gate node:
+
+- Subscribes to `scan` (`sensor_msgs/msg/LaserScan`) and `odom` (`nav_msgs/msg/Odometry`). It uses TF to express the LiDAR points in the robot's current base frame.
+- Subscribes to the configured velocity source, such as `cmd_vel_corridor` for the Scout. In managed mode it subscribes to both `cmd_vel_nav` and `cmd_vel_reactive` (`geometry_msgs/msg/Twist`). It also receives `control_lease` (`squad_interfaces/msg/ControlLease`), which tells it which source is allowed to move the robot.
+
+This node receives the robot's requested linear and angular velocities and checks how much of that motion it can allow. It checks that the command, scan, odometry and transforms are valid and recent. If the required data is missing or stale, it sends zero velocity. With valid data, it calls the `SafetyEvaluator` with the LiDAR points, the requested velocity, the measured velocity and the age of the scan. The evaluator returns the velocity to pass on, which can be the requested velocity, a reduced velocity or zero.
+
+- Publishes `cmd_vel_guard_input` (`geometry_msgs/msg/Twist`) with the velocity allowed by the gate. This is the input to the Collision Monitor.
+- Publishes `safety_state` (`squad_interfaces/msg/SafetyState`) with the decision, its reason and the requested and allowed velocities.
+- Publishes safety events on `/fleet/events` (`squad_interfaces/msg/RobotEvent`).
