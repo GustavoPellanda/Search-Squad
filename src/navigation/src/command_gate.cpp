@@ -60,6 +60,9 @@ class CommandGate : public rclcpp::Node
     static constexpr std::size_t MIN_SCAN_RAYS = 180;
     static constexpr double MIN_SCAN_COVERAGE_RAD = 6.0;
     static constexpr double FUTURE_SCAN_TOLERANCE_SECONDS = 0.05;
+    // The laser publishes at 10 Hz and encoder TF at 30 Hz in this simulator.
+    static constexpr double SCAN_TF_WAIT_SECONDS = 0.04;
+    static constexpr double MATCHED_SCAN_TIMEOUT = 0.16;
     static constexpr std::uint32_t NANOSECONDS_PER_SECOND = 1000000000;
     static constexpr std::chrono::milliseconds CONTROL_PERIOD{50};
 
@@ -82,6 +85,8 @@ class CommandGate : public rclcpp::Node
     double odom_timestamp_ = 0.0;
     std::chrono::steady_clock::time_point odom_arrival_{};
     sensor_msgs::msg::LaserScan::ConstSharedPtr scan_;
+    sensor_msgs::msg::LaserScan::ConstSharedPtr matched_scan_;
+    std::chrono::steady_clock::time_point matched_scan_arrival_{};
     geometry_msgs::msg::TransformStamped scan_to_current_base_;
 
     // Invalid messages replace previous validity, rather than retaining usable motion:
@@ -312,6 +317,7 @@ void CommandGate::scan_callback(sensor_msgs::msg::LaserScan::ConstSharedPtr mess
     const bool timestamp_valid =
         timestamp.sec >= 0 && timestamp.nanosec < NANOSECONDS_PER_SECOND;
     scan_valid_ = timestamp_valid && is_scan_valid(*message);
+    if(!scan_valid_) matched_scan_.reset();
     scan_timestamp_ = timestamp_valid ? rclcpp::Time(timestamp).seconds() : 0.0;
     scan_arrival_ = std::chrono::steady_clock::now();
     scan_ = message;
@@ -370,7 +376,8 @@ void CommandGate::control_loop()
     forward_allowed_ = false;
     if(inputs_are_ready()) {
         const auto points = obstacle_points();
-        const double age = std::max(0.0, now().seconds() - scan_timestamp_);
+        const double age = std::max(0.0,
+            (now() - rclcpp::Time(matched_scan_->header.stamp)).seconds());
         decision = safety_->evaluate(points,
             {requested.linear.x, requested.angular.z}, measured_velocity_,
             age);
@@ -408,6 +415,7 @@ bool CommandGate::inputs_are_ready()
     readiness_reason_ = "SCAN_STALE";
     if(scan_age < -FUTURE_SCAN_TOLERANCE_SECONDS || scan_age > scan_timeout_ ||
         std::chrono::duration<double>(wall_time - scan_arrival_).count() > scan_timeout_) {
+        matched_scan_.reset();
         return false;
     }
     readiness_reason_ = "COMMAND_INVALID_OR_STALE";
@@ -449,7 +457,9 @@ bool CommandGate::inputs_are_fresh(
 bool CommandGate::scan_transforms_are_available()
 {
     // Humble's monitor can ignore an unavailable source; enforce its required chain here:
-    const rclcpp::Time scan_time(scan_->header.stamp);
+    auto sensor_scan = scan_;
+    auto arrival = scan_arrival_;
+    rclcpp::Time scan_time(scan_->header.stamp);
     const auto no_wait = rclcpp::Duration::from_seconds(0.0);
     const bool sensor_to_base_available = transform_buffer_.canTransform(
         base_frame_,
@@ -462,11 +472,33 @@ bool CommandGate::scan_transforms_are_available()
     try {
         const auto pose = transform_buffer_.lookupTransform(
             odom_frame_, base_frame_, tf2::TimePointZero);
-        const double pose_age = (now() - rclcpp::Time(pose.header.stamp)).seconds();
+        const rclcpp::Time pose_time(pose.header.stamp);
+        const auto time = now();
+        const double pose_age = (time - pose_time).seconds();
         if(pose_age < -0.05 || pose_age > odom_timeout_) return false;
+
+        // A scan may arrive just before its encoder transform. In that one
+        // interval, use the preceding matched scan, still transformed to the
+        // latest base pose. Its actual age increases the braking horizon.
+        // The independent Collision Monitor continues receiving every scan.
+        if(scan_time > pose_time) {
+            const double lead = (scan_time - pose_time).seconds();
+            if(lead > SCAN_TF_WAIT_SECONDS || !matched_scan_) return false;
+            const rclcpp::Time previous(matched_scan_->header.stamp);
+            const double limit = std::min(scan_timeout_, MATCHED_SCAN_TIMEOUT);
+            if(previous >= scan_time || previous > pose_time ||
+                (time - previous).seconds() > limit ||
+                std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                    matched_scan_arrival_).count() > limit) return false;
+            sensor_scan = matched_scan_;
+            arrival = matched_scan_arrival_;
+            scan_time = previous;
+        }
         // Compensate robot motion between the scan and the latest measured local pose:
         scan_to_current_base_ = transform_buffer_.lookupTransform(
-            base_frame_, rclcpp::Time(pose.header.stamp), scan_frame_, scan_time, odom_frame_);
+            base_frame_, pose_time, scan_frame_, scan_time, odom_frame_);
+        matched_scan_ = sensor_scan;
+        matched_scan_arrival_ = arrival;
         return true;
     }
     catch(const tf2::TransformException &) {
@@ -485,10 +517,10 @@ std::vector<lidar_safety::Point> CommandGate::obstacle_points() const
         1 - 2 * (q.y * q.y + q.z * q.z));
     const double cosine = std::cos(yaw);
     const double sine = std::sin(yaw);
-    for(std::size_t ray = 0; ray < scan_->ranges.size(); ++ray) {
-        const double range = scan_->ranges[ray];
+    for(std::size_t ray = 0; ray < matched_scan_->ranges.size(); ++ray) {
+        const double range = matched_scan_->ranges[ray];
         if(!std::isfinite(range)) continue;
-        const double angle = scan_->angle_min + ray * scan_->angle_increment;
+        const double angle = matched_scan_->angle_min + ray * matched_scan_->angle_increment;
         const double x = range * std::cos(angle);
         const double y = range * std::sin(angle);
         points.push_back({transform.translation.x + cosine * x - sine * y,

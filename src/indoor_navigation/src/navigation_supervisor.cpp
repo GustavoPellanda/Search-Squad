@@ -2,6 +2,8 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -33,17 +35,28 @@ class NavigationSupervisor : public rclcpp::Node
     using PublicGoal = rclcpp_action::ServerGoalHandle<Navigate>;
     using BackendGoal = rclcpp_action::ClientGoalHandle<Navigate>;
     enum class Stage { IDLE, STOPPING, SENDING, ACTIVE, CANCELING, FINISHING, FAULT };
+    struct InterruptedGoal {
+        std::string phase;
+        std::string detail;
+    };
+    static constexpr double HANDOVER_TIMEOUT = 8.0;
+    static constexpr double POSE_RECOVERY_SECONDS = 2.0;
 
     rclcpp_action::GoalResponse receive_goal(
         const rclcpp_action::GoalUUID &, std::shared_ptr<const Navigate::Goal> goal
     );
     rclcpp_action::CancelResponse cancel_goal(const std::shared_ptr<PublicGoal> goal);
     void accept_goal(const std::shared_ptr<PublicGoal> goal);
+    void start_goal(const std::shared_ptr<PublicGoal> & goal);
+    void request_goal_interruption(const std::string & phase, const std::string & detail);
+    void send_backend_goal();
     void backend_response(const BackendGoal::SharedPtr & goal);
     void backend_feedback(
         BackendGoal::SharedPtr goal, const std::shared_ptr<const Navigate::Feedback> feedback
     );
     void backend_result(const BackendGoal::WrappedResult & result);
+    void finish_navigation(rclcpp_action::ResultCode code);
+    void stop_pending_goal();
     void control_request(
         const std::shared_ptr<squad_interfaces::srv::SetControl::Request> request,
         std::shared_ptr<squad_interfaces::srv::SetControl::Response> response
@@ -52,6 +65,7 @@ class NavigationSupervisor : public rclcpp::Node
     void pose_goal_callback(geometry_msgs::msg::PoseStamped::ConstSharedPtr message);
     void odom_callback(nav_msgs::msg::Odometry::ConstSharedPtr message);
     void control_loop();
+    void monitor_active_navigation();
     void select_source(const std::string & source, const std::string & reactive_mode = "hold");
     void transition(Stage stage);
     bool localization_ready();
@@ -63,6 +77,7 @@ class NavigationSupervisor : public rclcpp::Node
 
     std::string robot_;
     bool roam_on_idle_ = false;
+    bool allow_goal_replacement_ = false;
     bool task_owned_ = false;
     bool room_owned_ = false;
     std::chrono::steady_clock::time_point room_heartbeat_{};
@@ -81,6 +96,9 @@ class NavigationSupervisor : public rclcpp::Node
     squad_interfaces::msg::ControlLease lease_;
     std::string reported_phase_;
     std::shared_ptr<PublicGoal> public_goal_;
+    std::shared_ptr<PublicGoal> pending_goal_;
+    std::optional<InterruptedGoal> interruption_;
+    std::optional<std::chrono::steady_clock::time_point> pose_missing_since_;
     BackendGoal::SharedPtr backend_goal_;
     tf2_ros::Buffer buffer_;
     tf2_ros::TransformListener listener_;
@@ -102,7 +120,11 @@ NavigationSupervisor::NavigationSupervisor()
 {
     robot_ = std::string(get_namespace()).substr(1);
     roam_on_idle_ = declare_parameter("roam_on_idle", false);
+    allow_goal_replacement_ = declare_parameter("allow_goal_replacement", false);
     navigation_timeout_ = declare_parameter("navigation_timeout", 120.0);
+    if(!std::isfinite(navigation_timeout_) || navigation_timeout_ <= 0.0) {
+        throw std::invalid_argument("navigation_timeout must be finite and positive");
+    }
     lease_.source = "hold";
     lease_.reactive_mode = "hold";
     lease_.generation = 1;
@@ -140,7 +162,7 @@ NavigationSupervisor::NavigationSupervisor()
 }
 
 
-// Admit one finite map-frame goal only after localization and backend readiness:
+// Admit a new map-frame goal, or one replacement while independent navigation is active:
 rclcpp_action::GoalResponse NavigationSupervisor::receive_goal(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const Navigate::Goal> goal
 )
@@ -150,9 +172,12 @@ rclcpp_action::GoalResponse NavigationSupervisor::receive_goal(
     const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     const bool valid = goal->pose.header.frame_id == "map" && std::isfinite(p.x) &&
         std::isfinite(p.y) && std::isfinite(norm) && std::abs(norm - 1.0) < 0.05;
+    const bool idle = stage_ == Stage::IDLE && !public_goal_;
+    const bool can_replace = allow_goal_replacement_ && !task_owned_ && !room_owned_ &&
+        stage_ == Stage::ACTIVE && public_goal_ && !cancel_requested_ && !pending_goal_;
     std::string rejection;
     if(!valid) rejection = "Expected a finite map-frame goal with a normalized orientation";
-    else if(stage_ != Stage::IDLE || public_goal_) {
+    else if(!idle && !can_replace) {
         rejection = "Navigation is busy; wait for the current goal and handover to finish";
     }
     else if(!action_client_->action_server_is_ready()) rejection = "Nav2 is not ready";
@@ -170,6 +195,7 @@ rclcpp_action::CancelResponse NavigationSupervisor::cancel_goal(
     const std::shared_ptr<PublicGoal> goal
 )
 {
+    if(goal == pending_goal_) return rclcpp_action::CancelResponse::ACCEPT;
     if(goal != public_goal_) return rclcpp_action::CancelResponse::REJECT;
     cancel_requested_ = true;
     select_source("hold");
@@ -177,11 +203,25 @@ rclcpp_action::CancelResponse NavigationSupervisor::cancel_goal(
 }
 
 
-// Invalidate old commands before forwarding the newly accepted goal:
+// Keep a replacement pending until the active backend has terminated and stopped:
 void NavigationSupervisor::accept_goal(const std::shared_ptr<PublicGoal> goal)
+{
+    if(public_goal_) {
+        pending_goal_ = goal;
+        request_goal_interruption("GOAL_REPLACED", "Replacing the active navigation goal");
+        return;
+    }
+    start_goal(goal);
+}
+
+
+// Invalidate old commands and progress observations before forwarding a new goal:
+void NavigationSupervisor::start_goal(const std::shared_ptr<PublicGoal> & goal)
 {
     public_goal_ = goal;
     backend_goal_.reset();
+    interruption_.reset();
+    pose_missing_since_.reset();
     cancel_requested_ = false;
     cancel_sent_ = false;
     feedback_stamp_ = -1.0;
@@ -192,16 +232,47 @@ void NavigationSupervisor::accept_goal(const std::shared_ptr<PublicGoal> goal)
 }
 
 
-// A rejected backend goal cannot leave the Nav2 source enabled:
+// Remove motion authority immediately and retain the reason until the backend terminates:
+void NavigationSupervisor::request_goal_interruption(
+    const std::string & phase,
+    const std::string & detail
+)
+{
+    select_source("hold");
+    cancel_requested_ = true;
+    interruption_ = InterruptedGoal{phase, detail};
+}
+
+
+// Send one fixed map goal to this robot's private Nav2 action:
+void NavigationSupervisor::send_backend_goal()
+{
+    rclcpp_action::Client<Navigate>::SendGoalOptions options;
+    options.goal_response_callback = std::bind(
+        &NavigationSupervisor::backend_response, this, std::placeholders::_1);
+    options.feedback_callback = std::bind(&NavigationSupervisor::backend_feedback,
+        this, std::placeholders::_1, std::placeholders::_2);
+    options.result_callback = std::bind(
+        &NavigationSupervisor::backend_result, this, std::placeholders::_1);
+    auto backend_goal = *public_goal_->get_goal();
+    // The target is fixed in map even as the robot's localization updates:
+    backend_goal.pose.header.stamp = rclcpp::Time(0);
+    action_client_->async_send_goal(backend_goal, options);
+    transition(Stage::SENDING);
+}
+
+
+// Close a rejected backend goal while holding the robot for the next handover:
 void NavigationSupervisor::backend_response(const BackendGoal::SharedPtr & goal)
 {
-    if(stage_ == Stage::FAULT) {
+    if(stage_ != Stage::SENDING) {
         if(goal) action_client_->async_cancel_goal(goal);
         return;
     }
     backend_goal_ = goal;
     if(!goal) {
-        fail("Nav2 rejected the forwarded goal");
+        request_goal_interruption("NAVIGATION_FAILED", "Nav2 rejected the forwarded goal");
+        finish_navigation(rclcpp_action::ResultCode::ABORTED);
         return;
     }
     transition(Stage::ACTIVE);
@@ -228,18 +299,30 @@ void NavigationSupervisor::backend_feedback(
 }
 
 
-// Terminal results close the public goal before any reactive fallback is permitted:
+// Use only the terminal result of the private goal that owns this handover:
 void NavigationSupervisor::backend_result(const BackendGoal::WrappedResult & result)
 {
+    if(!backend_goal_ || result.goal_id != backend_goal_->get_goal_id()) return;
+    if(stage_ != Stage::ACTIVE && stage_ != Stage::CANCELING) return;
+    finish_navigation(result.code);
+}
+
+
+// Close the public goal before allowing another goal or the reactive source:
+void NavigationSupervisor::finish_navigation(rclcpp_action::ResultCode code)
+{
     select_source("hold");
-    if(stage_ == Stage::FAULT) return;
     if(public_goal_ && public_goal_->is_active()) {
         auto response = std::make_shared<Navigate::Result>();
         if(public_goal_->is_canceling()) {
             public_goal_->canceled(response);
-            report("CANCELED", "Nav2 cancellation completed");
+            report("CANCELED", "Navigation cancellation completed");
         }
-        else if(result.code == rclcpp_action::ResultCode::SUCCEEDED) {
+        else if(interruption_) {
+            public_goal_->abort(response);
+            report(interruption_->phase, interruption_->detail);
+        }
+        else if(code == rclcpp_action::ResultCode::SUCCEEDED) {
             public_goal_->succeed(response);
             report("GOAL_REACHED", "Navigation goal reached");
         }
@@ -251,6 +334,17 @@ void NavigationSupervisor::backend_result(const BackendGoal::WrappedResult & res
     public_goal_.reset();
     backend_goal_.reset();
     transition(Stage::FINISHING);
+}
+
+
+// A queued replacement may be canceled before it reaches the backend:
+void NavigationSupervisor::stop_pending_goal()
+{
+    if(!pending_goal_) return;
+    auto response = std::make_shared<Navigate::Result>();
+    if(pending_goal_->is_canceling()) pending_goal_->canceled(response);
+    else pending_goal_->abort(response);
+    pending_goal_.reset();
 }
 
 
@@ -267,8 +361,11 @@ void NavigationSupervisor::control_request(
     }
     if(request->mode == "stop") {
         task_owned_ = true;
-        cancel_requested_ = public_goal_ != nullptr;
+        if(public_goal_) {
+            request_goal_interruption("NAVIGATION_FAILED", "Navigation interrupted by stop request");
+        }
         select_source("hold");
+        stop_pending_goal();
         if(room_owned_) {
             if(backend_goal_) action_client_->async_cancel_goal(backend_goal_);
             fail("Explicit stop during a reserved room task; reservation retained");
@@ -302,7 +399,7 @@ void NavigationSupervisor::control_request(
         if(!task_owned_) return;
         select_source("reactive", "scan");
     }
-    else if(request->mode == "advance" || request->mode == "retreat") {
+    else if(request->mode == "room_motion") {
         if(!room_owned_) return;
         select_source("reactive", request->mode);
     }
@@ -316,7 +413,7 @@ void NavigationSupervisor::control_request(
         select_source("reactive", "roam");
     }
     else {
-        response->message = "Expected task, release, hold, scan, advance, retreat or roam";
+        response->message = "Expected task, release, hold, scan, room_motion or roam";
         return;
     }
     response->accepted = true;
@@ -336,10 +433,8 @@ void NavigationSupervisor::pose_goal_callback(
     geometry_msgs::msg::PoseStamped::ConstSharedPtr message
 )
 {
-    if(task_owned_ || stage_ != Stage::IDLE) {
-        report("GOAL_REJECTED", task_owned_ ?
-            "RViz goal ignored: task ownership or explicit hold is active" :
-            "RViz goal ignored: navigation is busy; wait for the current goal and handover");
+    if(task_owned_) {
+        report("GOAL_REJECTED", "RViz goal ignored: task ownership or explicit hold is active");
         return;
     }
     Navigate::Goal goal;
@@ -364,7 +459,8 @@ bool NavigationSupervisor::localization_ready()
         const auto pose = buffer_.lookupTransform("map", robot_ + "/base_footprint",
             tf2::TimePointZero);
         const double age = (now() - rclcpp::Time(pose.header.stamp)).seconds();
-        return age >= -0.1 && age < 0.6 && std::isfinite(pose.transform.translation.x);
+        const auto & position = pose.transform.translation;
+        return age >= -0.1 && age < 0.6 && std::isfinite(position.x) && std::isfinite(position.y);
     }
     catch(const tf2::TransformException &) {
         return false;
@@ -416,64 +512,49 @@ void NavigationSupervisor::control_loop()
 {
     const auto wall = std::chrono::steady_clock::now();
     const double stage_age = std::chrono::duration<double>(wall - stage_time_).count();
-    if(room_owned_ && std::chrono::duration<double>(wall - room_heartbeat_).count() > 1.5) {
+    if(stage_ != Stage::FAULT && room_owned_ &&
+        std::chrono::duration<double>(wall - room_heartbeat_).count() > 1.5) {
         if(backend_goal_ && !cancel_sent_) action_client_->async_cancel_goal(backend_goal_);
         fail("Room task owner heartbeat expired; entrance reservation retained");
     }
+    if(pending_goal_ && pending_goal_->is_canceling()) stop_pending_goal();
     if(stage_ == Stage::STOPPING && stopped() && stage_age > 0.35) {
         if(cancel_requested_) {
-            public_goal_->canceled(std::make_shared<Navigate::Result>());
-            public_goal_.reset();
-            transition(Stage::FINISHING);
+            finish_navigation(rclcpp_action::ResultCode::CANCELED);
         }
-        else {
-            rclcpp_action::Client<Navigate>::SendGoalOptions options;
-            options.goal_response_callback = std::bind(
-                &NavigationSupervisor::backend_response, this, std::placeholders::_1);
-            options.feedback_callback = std::bind(&NavigationSupervisor::backend_feedback,
-                this, std::placeholders::_1, std::placeholders::_2);
-            options.result_callback = std::bind(
-                &NavigationSupervisor::backend_result, this, std::placeholders::_1);
-            auto backend_goal = *public_goal_->get_goal();
-            // A goal in fixed map coordinates remains valid as localization updates:
-            backend_goal.pose.header.stamp = rclcpp::Time(0);
-            action_client_->async_send_goal(backend_goal, options);
-            transition(Stage::SENDING);
+        else if(localization_ready() && action_client_->action_server_is_ready()) {
+            send_backend_goal();
+        }
+        else if(stage_age > HANDOVER_TIMEOUT) {
+            request_goal_interruption("NAVIGATION_FAILED", "Navigation readiness did not recover");
+            finish_navigation(rclcpp_action::ResultCode::ABORTED);
         }
     }
     if(stage_ == Stage::ACTIVE && !cancel_requested_) {
-        const double goal_age = std::chrono::duration<double>(wall - goal_time_).count();
-        if(!localization_ready()) {
-            cancel_requested_ = true;
-            RCLCPP_WARN(get_logger(), "Canceling navigation because localization is unavailable");
-        }
-        else if(goal_age > navigation_timeout_) {
-            cancel_requested_ = true;
-            RCLCPP_WARN(get_logger(), "Canceling navigation after %.1f s", navigation_timeout_);
-        }
+        monitor_active_navigation();
     }
-    if(stage_ == Stage::ACTIVE && !cancel_requested_) {
-        if(backend_pose_fresh()) select_source("nav");
-        else if(std::chrono::duration<double>(wall - stage_time_).count() > 2.0) {
-            action_client_->async_cancel_goal(backend_goal_);
-            cancel_sent_ = true;
-            fail("Nav2 pose feedback is stale; refusing commands from an old TF cache");
-        }
-    }
-    if(cancel_requested_ && backend_goal_ && !cancel_sent_) {
+    if(stage_ == Stage::ACTIVE && cancel_requested_ && backend_goal_ && !cancel_sent_) {
         select_source("hold");
         cancel_sent_ = true;
         action_client_->async_cancel_goal(backend_goal_);
         transition(Stage::CANCELING);
     }
     if((stage_ == Stage::CANCELING || stage_ == Stage::SENDING ||
-        stage_ == Stage::STOPPING) &&
-        std::chrono::duration<double>(wall - stage_time_).count() > 8.0) {
+        stage_ == Stage::STOPPING || stage_ == Stage::FINISHING) &&
+        std::chrono::duration<double>(wall - stage_time_).count() > HANDOVER_TIMEOUT) {
         fail("Navigation handover timed out; manual recovery required");
     }
-    if(stage_ == Stage::FINISHING && stopped() && stage_age > 0.4) {
+    if(stage_ == Stage::FINISHING && stopped() &&
+        std::chrono::duration<double>(wall - stage_time_).count() > 0.4) {
         cancel_requested_ = false;
-        transition(Stage::IDLE);
+        if(pending_goal_) {
+            const auto replacement = pending_goal_;
+            pending_goal_.reset();
+            start_goal(replacement);
+        }
+        else {
+            transition(Stage::IDLE);
+        }
     }
     if(stage_ == Stage::IDLE && !task_owned_) {
         select_source(roam_on_idle_ && localization_ready() ? "reactive" : "hold", "roam");
@@ -481,6 +562,33 @@ void NavigationSupervisor::control_loop()
     lease_.header.stamp = now();
     lease_publisher_->publish(lease_);
     report_idle_activity();
+}
+
+
+// Hold for transient pose loss; a persistent failure ends the action after cancellation:
+void NavigationSupervisor::monitor_active_navigation()
+{
+    const auto wall = std::chrono::steady_clock::now();
+    const double goal_age = std::chrono::duration<double>(wall - goal_time_).count();
+    if(goal_age > navigation_timeout_) {
+        request_goal_interruption("NAVIGATION_FAILED", "Navigation deadline exceeded");
+        return;
+    }
+
+    const bool localized = localization_ready();
+    if(localized && backend_pose_fresh()) {
+        pose_missing_since_.reset();
+        select_source("nav");
+        return;
+    }
+    select_source("hold");
+    if(!pose_missing_since_) pose_missing_since_ = wall;
+    const double lost_seconds = std::chrono::duration<double>(wall - *pose_missing_since_).count();
+    if(lost_seconds >= POSE_RECOVERY_SECONDS) {
+        const std::string detail = localized ? "Nav2 pose feedback stayed stale" :
+            "Localization did not recover";
+        request_goal_interruption("NAVIGATION_FAILED", detail);
+    }
 }
 
 
@@ -530,6 +638,7 @@ void NavigationSupervisor::fail(const std::string & reason)
         public_goal_->abort(std::make_shared<Navigate::Result>());
     }
     public_goal_.reset();
+    stop_pending_goal();
     transition(Stage::FAULT);
     report("FAULT", reason);
 }

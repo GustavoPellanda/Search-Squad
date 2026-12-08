@@ -1,8 +1,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Transform.h>
+#include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/static_transform_broadcaster.h>
@@ -23,9 +27,9 @@
 /*
 Bootstrap independent SLAM without inventing global odometry. Capture a measured
 world<-odom transform once per robot, matching Gazebo and encoder timestamps.
-Use these initial anchors and live encoder TF to exclude peer returns from the
-SLAM-only scans. Raw scans still feed perception, costmaps and motor protection.
-After SLAM initializes, place each explorer's local map in the Scout map once.
+Exclude peer returns from the SLAM-only scans using current aligned SLAM poses
+when available, with the initial encoder anchors as a startup fallback. Raw
+scans still feed perception, costmaps and motor protection.
 No map matching, cross-robot constraints or continuous Gazebo localization runs.
 */
 class SlamFrontend : public rclcpp::Node
@@ -49,6 +53,8 @@ class SlamFrontend : public rclcpp::Node
         sensor_msgs::msg::LaserScan::ConstSharedPtr scan;
         rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr publisher;
         std::size_t masked_beams = 0;
+        std::optional<tf2::Transform> last_slam_correction;
+        std::int64_t last_correction_stamp = -1;
     };
 
     void tick();
@@ -58,7 +64,14 @@ class SlamFrontend : public rclcpp::Node
     void receive_scan(sensor_msgs::msg::LaserScan::ConstSharedPtr scan, std::size_t index);
     void filter_pending_scans();
     bool filter_scan(Robot & robot);
+    std::optional<tf2::Vector3> aligned_peer_in_sensor(
+        const Robot & robot,
+        const Robot & peer,
+        const sensor_msgs::msg::LaserScan & scan,
+        const rclcpp::Time & stamp
+    );
     void align_local_maps();
+    void report_correction_jump(Robot & robot);
     void publish_status();
     static tf2::Transform planar_pose(const geometry_msgs::msg::Pose & pose);
 
@@ -123,9 +136,58 @@ void SlamFrontend::tick()
     sample_initial_poses();
     filter_pending_scans();
     align_local_maps();
+    for(std::size_t index = 1; index < robots_.size(); ++index) {
+        report_correction_jump(robots_[index]);
+    }
     if(++status_ticks_ >= 20) {
         publish_status();
         status_ticks_ = 0;
+    }
+}
+
+
+// Compare consecutive SLAM corrections at the same encoder position:
+void SlamFrontend::report_correction_jump(Robot & robot)
+{
+    if(!robot.aligned) return;
+    try {
+        const auto update = buffer_.lookupTransform(
+            robot.name + "/slam_map", robot.name + "/odom", tf2::TimePointZero
+        );
+        const auto stamp = rclcpp::Time(update.header.stamp).nanoseconds();
+        if(stamp <= robot.last_correction_stamp) return;
+
+        tf2::Transform correction;
+        tf2::fromMsg(update.transform, correction);
+        if(robot.last_slam_correction) {
+            // Apply both transforms to one body position so wheel motion is
+            // excluded and yaw changes are measured at the robot, not the origin:
+            const auto base = buffer_.lookupTransform(
+                robot.name + "/odom", robot.name + "/base_footprint", tf2::TimePointZero
+            );
+            const auto & position = base.transform.translation;
+            const tf2::Vector3 body(position.x, position.y, 0.0);
+            const auto & previous = *robot.last_slam_correction;
+            const double shift = (correction * body).distance(previous * body);
+            const double radians = std::abs(tf2::getYaw(
+                previous.getRotation().inverse() * correction.getRotation()
+            ));
+            if(shift >= 0.08 || radians >= 0.105) {
+                RCLCPP_WARN(
+                    get_logger(),
+                    "%s: SLAM pose correction at %.2f s changed by %.3f m and %.1f deg",
+                    robot.name.c_str(),
+                    now().seconds(),
+                    shift,
+                    radians * 180.0 / std::acos(-1.0)
+                );
+            }
+        }
+        robot.last_slam_correction = correction;
+        robot.last_correction_stamp = stamp;
+    }
+    catch(const tf2::TransformException &) {
+        // Diagnostic only. Scan processing can continue while TF catches up.
     }
 }
 
@@ -231,6 +293,7 @@ void SlamFrontend::filter_pending_scans()
 }
 
 
+// Filter peer returns using one common frame per pair at the acquisition time:
 bool SlamFrontend::filter_scan(Robot & robot)
 {
     const auto & scan = *robot.scan;
@@ -243,6 +306,14 @@ bool SlamFrontend::filter_scan(Robot & robot)
         std::vector<tf2::Vector3> peers_in_sensor;
         for(const auto & peer : robots_) {
             if(peer.name == robot.name) continue;
+            const auto aligned_position = aligned_peer_in_sensor(robot, peer, scan, stamp);
+            if(aligned_position) {
+                peers_in_sensor.push_back(*aligned_position);
+                continue;
+            }
+
+            // The initial frame offsets and live encoder poses are available
+            // before either SLAM starts publishing its aligned TF chain:
             tf2::Transform odom_from_peer;
             tf2::fromMsg(buffer_.lookupTransform(
                 peer.name + "/odom", peer.name + "/base_footprint", stamp).transform,
@@ -262,9 +333,9 @@ bool SlamFrontend::filter_scan(Robot & robot)
             const double y = range * std::sin(angle);
             for(const auto & peer : peers_in_sensor) {
                 if(std::hypot(x - peer.x(), y - peer.y()) > peer_radius_) continue;
-                // Karto ignores ranges <= range_min for both matching and ray tracing.
-                // Zero suppresses this beam; +inf would incorrectly clear behind the peer.
-                filtered.ranges[beam] = 0.0F;
+                // A masked beam has no structural measurement. Karto skips NaN in
+                // scan matching and ray tracing, while a zero still enters correlation.
+                filtered.ranges[beam] = std::numeric_limits<float>::quiet_NaN();
                 ++robot.masked_beams;
                 break;
             }
@@ -275,6 +346,32 @@ bool SlamFrontend::filter_scan(Robot & robot)
     catch(const tf2::TransformException &) {
         // The scan may precede a peer's encoder TF; retry only while its stamp is fresh.
         return false;
+    }
+}
+
+
+// Locate the peer in the scanning LiDAR frame without accumulating encoder-only drift:
+std::optional<tf2::Vector3> SlamFrontend::aligned_peer_in_sensor(
+    const Robot & robot,
+    const Robot & peer,
+    const sensor_msgs::msg::LaserScan & scan,
+    const rclcpp::Time & stamp
+)
+{
+    if(!robot.aligned || !peer.aligned) return std::nullopt;
+    try {
+        // Both robots must have map-frame transforms for the same instant.
+        // Mixing an aligned pose with a startup encoder anchor biases the mask:
+        const auto peer_pose = buffer_.lookupTransform(
+            scan.header.frame_id,
+            peer.name + "/base_footprint",
+            stamp
+        );
+        const auto & position = peer_pose.transform.translation;
+        return tf2::Vector3(position.x, position.y, position.z);
+    }
+    catch(const tf2::TransformException &) {
+        return std::nullopt;
     }
 }
 

@@ -128,6 +128,8 @@ class EntranceDetector : public rclcpp::Node
         const tf2::Transform & map_from_odom
     ) const;
     bool map_blocks_opening(const geometry_msgs::msg::Pose & pose, double width) const;
+    bool map_supports_opening(const geometry_msgs::msg::Pose & pose, double width) const;
+    int map_occupancy(double x, double y) const;
     void update_entrance(
         const Candidate & candidate,
         const tf2::Vector3 & viewpoint,
@@ -469,7 +471,7 @@ bool EntranceDetector::scan_is_valid(const Scan & scan) const
 }
 
 
-// Preserve local IDs through map corrections, but never silently move all old landmarks by one TF:
+// Revalidate measured landmarks after a correction in the Scout's localization:
 void EntranceDetector::update_reference_frames(
     const tf2::Transform & odom_from_base,
     const tf2::Transform & map_from_odom
@@ -490,11 +492,21 @@ void EntranceDetector::update_reference_frames(
         }
         else if(map_jump > max_map_translation_jump_ || map_rotation > max_map_rotation_jump_) {
             for(auto & track : tracks_) {
-                track.map_pose_valid = false;
+                if(track.id == 0) continue;
+                // A correction to the current pose may leave earlier SLAM poses in
+                // place. Reuse a historical door only if the live grid still shows
+                // both jambs and clear floor on its corridor side.
+                track.map_pose_valid = map_supports_opening(track.map_pose, track.geometry.width);
+                if(track.map_pose_valid) continue;
+                const auto projected = project_to_map(track.geometry, map_from_odom);
+                if(map_supports_opening(projected, track.geometry.width)) {
+                    track.map_pose = projected;
+                    track.map_pose_valid = true;
+                }
             }
             registry_changed_ = true;
             RCLCPP_WARN(get_logger(),
-                "Map correction withdrew entrance poses pending reobservation");
+                "Map correction rechecked entrance poses against the observed jambs");
         }
     }
     previous_odom_from_base_ = odom_from_base;
@@ -679,26 +691,65 @@ bool EntranceDetector::map_blocks_opening(
     int known_cells = 0;
     int occupied_cells = 0;
     // Sample the central 80% of the threshold, away from uncertain jamb pixels.
-    // Map origin may be rotated: first transform map coordinates into the grid frame:
     for(int sample = -4; sample <= 4; ++sample) {
         const double offset = sample * width / 10.0;
-        const tf2::Vector3 point = grid_from_map_ * tf2::Vector3(
+        const int occupancy = map_occupancy(
             pose.position.x - std::sin(inward_yaw) * offset,
-            pose.position.y + std::cos(inward_yaw) * offset, 0.0
+            pose.position.y + std::cos(inward_yaw) * offset
         );
-        const double column = std::floor(point.x() / map_->info.resolution);
-        const double row = std::floor(point.y() / map_->info.resolution);
-        if(column < 0 || row < 0 || column >= map_->info.width || row >= map_->info.height) {
-            continue;
-        }
-        const auto index = std::size_t(column) + std::size_t(row) * map_->info.width;
-        const int occupancy = map_->data[index];
         if(occupancy < 0) continue;
         ++known_cells;
         if(occupancy >= occupied_threshold_) ++occupied_cells;
     }
     // Require several occupied samples and a majority; one wall-edge pixel is insufficient:
     return occupied_cells >= 3 && occupied_cells * 2 > known_cells;
+}
+
+
+// Corroborate a historical threshold with structure from the latest shared grid:
+bool EntranceDetector::map_supports_opening(
+    const geometry_msgs::msg::Pose & pose, double width
+) const
+{
+    if(!map_ || map_blocks_opening(pose, width)) return false;
+    const double yaw = 2.0 * std::atan2(pose.orientation.z, pose.orientation.w);
+    const double cosine = std::cos(yaw);
+    const double sine = std::sin(yaw);
+    const auto occupancy = [&](double depth, double lateral) {
+        return map_occupancy(pose.position.x + depth * cosine - lateral * sine,
+            pose.position.y + depth * sine + lateral * cosine);
+    };
+
+    // Check separated points along the approach. Unknown alone cannot prove an aperture.
+    for(const double offset : {-0.25 * width, 0.0, 0.25 * width}) {
+        const int value = occupancy(-0.20, offset);
+        if(value < 0 || value > 35) return false;
+    }
+    const double step = map_->info.resolution;
+    for(const double side : {-1.0, 1.0}) {
+        bool observed = false;
+        for(double depth = -0.25; depth <= 0.25 && !observed; depth += step) {
+            for(double outward = 0.0; outward <= 0.20; outward += step) {
+                if(occupancy(depth, side * (width / 2.0 + outward)) >= occupied_threshold_) {
+                    observed = true;
+                    break;
+                }
+            }
+        }
+        if(!observed) return false;
+    }
+    return true;
+}
+
+
+// Map coordinates need the full grid-origin transform, including its yaw:
+int EntranceDetector::map_occupancy(double x, double y) const
+{
+    const auto point = grid_from_map_ * tf2::Vector3(x, y, 0.0);
+    const double column = std::floor(point.x() / map_->info.resolution);
+    const double row = std::floor(point.y() / map_->info.resolution);
+    if(column < 0 || row < 0 || column >= map_->info.width || row >= map_->info.height) return -1;
+    return map_->data[std::size_t(column) + std::size_t(row) * map_->info.width];
 }
 
 

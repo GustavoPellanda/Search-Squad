@@ -1,10 +1,21 @@
 /**:
   ros__parameters:
-    # Viewpoint clearance exceeds Nav2's 0.35 m circle plus its 0.01 m padding.
-    # The reactive controller observes while stopped if there is no room to rotate:
-    clearance: 0.40
-    passage_clearance: 0.40
-    minimum_frontier_length: 0.30
-    observation_seconds: 2.5
-    exploration_timeout: 600.0
+    # Leave margin around the protected footprint for a straight observation leg.
+    clearance: 0.25
+    passage_clearance: 0.25
+    # Also require a scan and a map revision newer than the stop.
+    observation_seconds: 1.0
+    # Fraction of estimated accessible floor, once observed walls bound the room.
+    minimum_coverage: 0.95
+    # Rank views by information gain and clearance-weighted travel, with soft route costs.
+    travel_cost_weight: 0.55
+    direction_change_weight: 0.65
+    revisit_weight: 0.30
+    # Metres. A route near recorded positions is considered repeated after its prefix.
+    revisit_radius: 0.26
+    travel_sample_spacing: 0.30
+    exploration_timeout: 330.0
+    # Verify a fresh view before returning when new map evidence stalls (simulated seconds).
+    exploration_no_progress_timeout: 60.0
+    return_timeout: 240.0
     maximum_failed_goals: 6

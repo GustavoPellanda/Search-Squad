@@ -16,8 +16,8 @@
 #include <squad_interfaces/msg/safety_state.hpp>
 
 /*
-Permanent LiDAR obstacle response. Roaming, straight travel, scans and holds produce
-commands upstream of protection. No task completion or lifetime timer lives here.
+Permanent LiDAR obstacle response. Roaming, scans and leased room motions produce
+commands upstream of protection. The room task owns its route and completion.
 */
 class ReactiveController : public rclcpp::Node
 {
@@ -37,11 +37,12 @@ class ReactiveController : public rclcpp::Node
     bool update_sector_clearances(const sensor_msgs::msg::LaserScan & scan);
     void lease_callback(squad_interfaces::msg::ControlLease::ConstSharedPtr message);
     void safety_callback(squad_interfaces::msg::SafetyState::ConstSharedPtr message);
-    void retreat_callback(geometry_msgs::msg::TwistStamped::ConstSharedPtr message);
+    void room_motion_callback(geometry_msgs::msg::TwistStamped::ConstSharedPtr message);
     void control_loop();
     bool scan_is_fresh(double ros_time) const;
     bool forward_is_blocked() const;
     double forward_velocity() const;
+    geometry_msgs::msg::Twist room_velocity() const;
     geometry_msgs::msg::Twist calculate_velocity();
     void report_state(const std::string & state);
 
@@ -52,7 +53,8 @@ class ReactiveController : public rclcpp::Node
     static constexpr double SIDE_OUTER_ANGLE_RAD = 1.75;
     static constexpr double MIN_FORWARD_SPEED_RATIO = 0.15;
     static constexpr double FUTURE_SCAN_TOLERANCE_SECONDS = 0.05;
-    static constexpr double RETREAT_COMMAND_TIMEOUT = 0.45;  // Room updates at 5 Hz.
+    static constexpr double ROOM_COMMAND_TIMEOUT = 0.35;  // Room updates at 10 Hz.
+    static constexpr double ROOM_FRONT_STOP = 0.22;       // Metres, along a short planned leg.
     static constexpr std::uint32_t NANOSECONDS_PER_SECOND = 1000000000;
     static constexpr std::chrono::milliseconds CONTROL_PERIOD{50};
 
@@ -71,9 +73,9 @@ class ReactiveController : public rclcpp::Node
     double observation_turn_clearance_ = 0.0;
     std::string expected_scan_frame_;
     std::string base_frame_;
-    geometry_msgs::msg::TwistStamped::ConstSharedPtr retreat_command_;
-    std::chrono::steady_clock::time_point retreat_arrival_{};
-    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr retreat_subscription_;
+    geometry_msgs::msg::TwistStamped::ConstSharedPtr room_command_;
+    std::chrono::steady_clock::time_point room_command_arrival_{};
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr room_subscription_;
 
     // Latest scan, expressed in the robot's laser frame (X forward, Y left):
     double front_clearance_ = 0.0;
@@ -162,9 +164,9 @@ void ReactiveController::initialize_communication()
         std::bind(&ReactiveController::lease_callback, this, std::placeholders::_1)
     );
     if(managed_) {
-        retreat_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
-            "room_retreat", 1,
-            std::bind(&ReactiveController::retreat_callback, this, std::placeholders::_1)
+        room_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
+            "room_motion", 1,
+            std::bind(&ReactiveController::room_motion_callback, this, std::placeholders::_1)
         );
     }
     safety_subscription_ = create_subscription<squad_interfaces::msg::SafetyState>(
@@ -266,40 +268,44 @@ void ReactiveController::lease_callback(
 {
     if(message->header.stamp.sec < 0 || message->header.stamp.nanosec >= 1000000000U) {
         reactive_mode_ = "hold";
+        room_command_.reset();
         return;
     }
     const double age = (now() - rclcpp::Time(message->header.stamp)).seconds();
     const bool known_mode = message->reactive_mode == "hold" ||
         message->reactive_mode == "roam" || message->reactive_mode == "scan" ||
-        message->reactive_mode == "advance" || message->reactive_mode == "retreat";
+        message->reactive_mode == "room_motion";
     if(age < -0.05 || age > 0.35 || !known_mode) {
         reactive_mode_ = "hold";
+        room_command_.reset();
         return;
     }
     const std::string next_mode = message->source == "reactive" ?
         message->reactive_mode : "hold";
     if(next_mode != reactive_mode_) {
         motion_state_ = MotionState::FORWARD;
-        retreat_command_.reset();
+        room_command_.reset();
     }
     reactive_mode_ = next_mode;
     lease_arrival_ = std::chrono::steady_clock::now();
 }
 
 
-// Retain only current planar reverse requests for the active room lease:
-void ReactiveController::retreat_callback(geometry_msgs::msg::TwistStamped::ConstSharedPtr message)
+// Retain only finite body-frame requests accepted under the active room lease:
+void ReactiveController::room_motion_callback(
+    geometry_msgs::msg::TwistStamped::ConstSharedPtr message
+)
 {
     const auto & stamp = message->header.stamp;
-    if(reactive_mode_ != "retreat" || message->header.frame_id != base_frame_ ||
+    if(reactive_mode_ != "room_motion" || message->header.frame_id != base_frame_ ||
         stamp.sec < 0 || stamp.nanosec >= NANOSECONDS_PER_SECOND ||
-        !std::isfinite(message->twist.linear.x) || message->twist.linear.x > 0.0 ||
+        !std::isfinite(message->twist.linear.x) ||
         !std::isfinite(message->twist.angular.z)) {
-        retreat_command_.reset();
+        room_command_.reset();
         return;
     }
-    retreat_command_ = message;
-    retreat_arrival_ = std::chrono::steady_clock::now();
+    room_command_ = message;
+    room_command_arrival_ = std::chrono::steady_clock::now();
 }
 
 
@@ -328,29 +334,9 @@ void ReactiveController::control_loop()
     if(!enabled || !scan_is_fresh(now().seconds())) {
         report_state("HOLD");
     }
-    else if(managed_ && reactive_mode_ == "advance") {
-        // RoomExplorer bounds direction and distance in map. Stop at an
-        // obstacle to keep the robot on its current line through the room:
-        if(!forward_is_blocked()) command.linear.x = forward_velocity();
-        // Report the selected maneuver once. RoomExplorer reports lack of progress
-        // at its deadline, independently of short braking-envelope interventions:
-        report_state("ROOM_ADVANCE_REQUESTED");
-    }
-    else if(managed_ && reactive_mode_ == "retreat") {
-        // Expire steering independently of the lease. The command gate checks
-        // rear and rotational clearance once the fresh request is selected:
-        if(retreat_command_) {
-            const double age = (now() - rclcpp::Time(retreat_command_->header.stamp)).seconds();
-            const double receipt_age = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - retreat_arrival_
-            ).count();
-            if(age >= -0.05 && age < RETREAT_COMMAND_TIMEOUT &&
-                receipt_age < RETREAT_COMMAND_TIMEOUT) {
-                command.linear.x = retreat_command_->twist.linear.x;
-                command.angular.z = retreat_command_->twist.angular.z;
-            }
-        }
-        report_state("ROOM_RETREAT_REQUESTED");
+    else if(managed_ && reactive_mode_ == "room_motion") {
+        command = room_velocity();
+        report_state("ROOM_MOTION_REQUESTED");
     }
     else if(managed_ && reactive_mode_ == "scan") {
         // A 360-degree LiDAR can observe while stopped in a confined passage.
@@ -365,6 +351,28 @@ void ReactiveController::control_loop()
         command = calculate_velocity();
     }
     command_publisher_->publish(command);
+}
+
+
+// Limit a fresh observation-leg or exit request before the common swept-footprint checks:
+geometry_msgs::msg::Twist ReactiveController::room_velocity() const
+{
+    geometry_msgs::msg::Twist command;
+    if(!room_command_) return command;
+    const double age = (now() - rclcpp::Time(room_command_->header.stamp)).seconds();
+    const double receipt_age = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - room_command_arrival_
+    ).count();
+    if(age < -0.05 || age >= ROOM_COMMAND_TIMEOUT || receipt_age >= ROOM_COMMAND_TIMEOUT) {
+        return command;
+    }
+
+    // Preserve the planned heading. An obstacle stops the leg so the room
+    // task can plan another view, while the common gate checks the full sweep.
+    command.linear.x = std::clamp(room_command_->twist.linear.x, -forward_speed_, forward_speed_);
+    command.angular.z = std::clamp(room_command_->twist.angular.z, -turn_speed_, turn_speed_);
+    if(command.linear.x > 0.0 && front_clearance_ <= ROOM_FRONT_STOP) command.linear.x = 0.0;
+    return command;
 }
 
 

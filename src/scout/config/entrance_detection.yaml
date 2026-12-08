@@ -30,7 +30,7 @@
     # A map is corroboration: unknown cells neither confirm nor reject an opening.
     occupied_threshold: 65
     # Discontinuous odometry resets the session. A large map correction keeps local
-    # IDs but withdraws old projections until those entrances are observed again.
+    # IDs and requires the observed jambs to corroborate each published projection.
     max_odom_jump: 0.5
     max_map_translation_jump: 0.25
     max_map_rotation_jump: 0.15

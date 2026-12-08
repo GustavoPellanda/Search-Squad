@@ -2,7 +2,16 @@ entrance_dispatcher:
   ros__parameters:
     # Eligible explorers; detected entrances are queued independently of robot names.
     robots: [explorer_1, explorer_2]
+    # The dispatcher also checks all configured explorers at a doorway.
+    traffic_robots: [scout]
+    passage_robot_distance: 0.40
+    # Prefer explorers below this quota when more than one can take a room.
+    rooms_per_explorer: 2
+    # The canonical world has four doorways. Wait for all four verified returns.
+    expected_rooms: 4
     approach_distance: 0.55
+    # Match the NavFn goal tolerance used by the canonical profile.
+    approach_goal_tolerance: 0.12
     # Stop just inside the room after crossing its detected threshold.
     entry_distance: 0.40
     # Prefer an observed point near the centre without approaching the jambs.

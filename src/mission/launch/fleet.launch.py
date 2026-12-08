@@ -4,8 +4,9 @@ All modes spawn and protect the three robots. Hold keeps the selected command
 source fixed; reactive starts standalone roaming. Navigation and room add live
 mapping and a supervisor that owns command selection. Navigation roams when idle;
 room waits for an assignment. The other robots keep their hold command source.
+Navigation with robot:=all starts a supervised Nav2 stack for each robot.
 The default starts fuzzy Scout following, parallel individual SLAM, one shared
-map and queued entrance assignments with brief room visits for both explorers.
+map and queued entrance assignments with frontier exploration for both explorers.
 dispatch_entrances:=false retains Scout-only motion. Other legacy profiles retain
 their command selection and assisted mapping.
 """
@@ -54,6 +55,9 @@ def compose(context: LaunchContext) -> list:
     obstacle_test_pose = LaunchConfiguration('obstacle_test_pose').perform(context) == 'true'
     task_file = LaunchConfiguration('task_file').perform(context)
     test_map = LaunchConfiguration('test_map').perform(context)
+    fleet_navigation = robot == 'all'
+    if fleet_navigation and (mode != 'navigation' or test_map or obstacle_test_pose):
+        raise ValueError('robot:=all requires navigation with the live map and normal spawn')
     log_file = LaunchConfiguration('log_file').perform(context)
     dispatch_option = LaunchConfiguration('dispatch_entrances').perform(context)
     # Enable dispatch by default only where both explorers have common-map localization:
@@ -100,7 +104,7 @@ def compose(context: LaunchContext) -> list:
     # Every robot gets its own spawn and protection chain; only one source is selected:
     actions = [include('simulation', 'world.launch.py', gui=gui)]
     actions.extend(create_robot_actions(
-        fleet, robot, source, obstacle_test_pose, dispatch_entrances
+        fleet, robot, source, obstacle_test_pose, dispatch_entrances, fleet_navigation
     ))
 
     # Mapping backends are exclusive; parallel SLAM also aligns the explorers' map frames:
@@ -112,7 +116,11 @@ def compose(context: LaunchContext) -> list:
         actions.extend(create_entrance_dispatch_actions())
 
     # Mapping and supervised Nav2 are shared by navigation and room profiles:
-    if managed_navigation:
+    if fleet_navigation:
+        actions.extend(create_mapping_actions())
+        for fleet_robot in fleet['robots']:
+            actions.append(create_shared_map_navigator(fleet_robot, allow_goal_replacement=True))
+    elif managed_navigation:
         actions.extend(create_managed_navigation_actions(robot, mode, test_map))
     if mode == 'scout':
         # Start exactly one map authority. Local fuzzy geometry still uses encoder odom:
@@ -122,7 +130,7 @@ def compose(context: LaunchContext) -> list:
             'scout', 'scout.launch.py', robot=robot,
             autostart=LaunchConfiguration('scout_autostart').perform(context),
         ))
-    if managed_navigation or mode == 'reactive':
+    if not fleet_navigation and (managed_navigation or mode == 'reactive'):
         actions.append(include(
             'explorer',
             'reactive.launch.py',
@@ -131,8 +139,12 @@ def compose(context: LaunchContext) -> list:
         ))
 
     actions.extend(create_logging_actions(log_file, terminal_enabled))
+    if dispatch_entrances and (gui == 'true' or rviz_enabled):
+        # Start the subscriber now. The dispatcher result opens its window after the returns:
+        actions.append(create_mission_map_viewer())
     if rviz_enabled:
-        actions.append(create_rviz_node(robot, mission_share, mode, mapping_backend))
+        view_robot = 'explorer_1' if fleet_navigation else robot
+        actions.append(create_rviz_node(view_robot, mission_share, mode, mapping_backend))
     if task_file:
         if mode != 'room':
             raise ValueError('task_file requires mode:=room')
@@ -153,6 +165,7 @@ def include(package: str, filename: str, **arguments) -> GroupAction:
 def create_robot_actions(
     fleet: dict, selected_robot: str, selected_source: str, obstacle_test_pose: bool,
     dispatch_entrances: bool = False,
+    fleet_navigation: bool = False,
 ) -> list:
     """Spawn each Burger at its configured pose and connect its protected command input."""
     actions = []
@@ -164,7 +177,7 @@ def create_robot_actions(
             source = selected_source
             if obstacle_test_pose:
                 pose = fleet['obstacle_test_pose']
-        if dispatch_entrances and robot in ('explorer_1', 'explorer_2'):
+        if fleet_navigation or (dispatch_entrances and robot in ('explorer_1', 'explorer_2')):
             source = 'managed'
         pose_arguments = {coordinate: str(value) for coordinate, value in pose.items()}
         actions.append(include('simulation', 'robot.launch.py', robot=robot, **pose_arguments))
@@ -179,24 +192,30 @@ def create_robot_actions(
     return actions
 
 
+def create_shared_map_navigator(robot: str, *, allow_goal_replacement: bool = False) -> GroupAction:
+    """Apply the narrow-passage configuration to a private stack on the live map."""
+    return include(
+        'indoor_navigation',
+        'navigation.launch.py',
+        robot=robot,
+        roam_on_idle='false',
+        allow_goal_replacement='true' if allow_goal_replacement else 'false',
+        # Full-length approaches can cross the bend at the protected drive speed.
+        navigation_timeout='210.0',
+        enable_room_filter='false',
+        clear_static_footprint='true',
+        prefer_live_observations='true',
+        use_protection_footprint='true',
+    )
+
+
 def create_entrance_dispatch_actions() -> list:
     """Start two independent supervised navigators and dispatch queued doorways."""
     actions = []
     for robot in ('explorer_1', 'explorer_2'):
-        actions.append(include(
-            'indoor_navigation',
-            'navigation.launch.py',
-            robot=robot,
-            roam_on_idle='false',
-            # Full-length approaches can cross the bend at the protected drive speed.
-            navigation_timeout='210.0',
-            enable_room_filter='false',
-            clear_static_footprint='true',
-            prefer_live_observations='true',
-            use_protection_footprint='true',
-        ))
+        actions.append(create_shared_map_navigator(robot))
         actions.append(include('explorer', 'reactive.launch.py', robot=robot, managed='true'))
-        actions.append(create_room_explorer(robot, brief_visit=True))
+        actions.append(create_room_explorer(robot, entry_already_reached=True))
     # The parallel SLAM backend already supplies map and each robot's localization.
     # Use the existing public supervisor action; no additional mapper or TF authority:
     dispatcher = Node(
@@ -205,10 +224,25 @@ def create_entrance_dispatch_actions() -> list:
         parameters=[os.path.join(
             get_package_share_directory('dispatcher'), 'config', 'entrance_dispatch.yaml'
         ), {'use_sim_time': True}],
-        remappings=[('entrances', '/fleet/entrances'), ('events', '/fleet/events')],
+        remappings=[
+            ('entrances', '/fleet/entrances'),
+            ('events', '/fleet/events'),
+            ('mission_result', '/fleet/mission_result'),
+        ],
         output='screen',
     )
     return actions + [dispatcher]
+
+
+def create_mission_map_viewer() -> Node:
+    """Show one comparison image from the three SLAM maps and the fused map."""
+    return Node(
+        package='mission',
+        executable='mission_map_viewer',
+        name='mission_map_viewer',
+        parameters=[{'use_sim_time': True}],
+        output='screen',
+    )
 
 
 def create_mapping_actions() -> list:
@@ -237,28 +271,21 @@ def create_managed_navigation_actions(robot: str, mode: str, test_map: str) -> l
         'navigation.launch.py',
         robot=robot,
         roam_on_idle='true' if mode == 'navigation' else 'false',
+        allow_goal_replacement='true' if mode == 'navigation' else 'false',
         test_map=test_map,
+        enable_room_filter='false',
     )
     return create_mapping_actions() + [navigation, create_room_explorer(robot)]
 
 
-def create_room_explorer(robot: str, brief_visit: bool = False) -> Node:
-    """Use the same room action for the post-entry visit and the legacy room profile."""
-    # Room goals use the supervisor; observation positions use this dedicated behavior tree:
+def create_room_explorer(robot: str, entry_already_reached: bool = False) -> Node:
+    """Use the same room exploration after dispatcher or standalone entry."""
     room_parameters = os.path.join(
         get_package_share_directory('explorer'), 'config', 'room_exploration.yaml'
     )
-    observation_tree = os.path.join(
-        get_package_share_directory('indoor_navigation'),
-        'behavior_trees',
-        'observe_position.xml',
-    )
-    overrides = {'use_sim_time': True, 'observation_behavior_tree': observation_tree}
-    if brief_visit:
-        # The canonical Nav2 profile uses the protected footprint (0.191 m plus
-        # padding). A 0.25 m margin verifies entry yet fits the 0.40 m entry goal.
-        overrides.update(brief_visit=True, clearance=0.25, passage_clearance=0.25,
-                         observation_seconds=18.0, exploration_timeout=30.0)
+    # Parallel SLAM supplies each Explorer's registered grid for interior planning.
+    overrides = {'use_sim_time': True, 'entry_already_reached': entry_already_reached,
+                 'require_local_map': entry_already_reached}
     return Node(
         package='explorer',
         executable='room_explorer',
@@ -357,8 +384,8 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument(
             'robot',
             default_value='auto',
-            choices=['auto', 'scout', 'explorer_1', 'explorer_2'],
-            description='Auto selects Scout in scout mode and explorer_1 in other profiles.',
+            choices=['auto', 'scout', 'explorer_1', 'explorer_2', 'all'],
+            description='Select a robot. Navigation also accepts all for independent stacks.',
         ),
         DeclareLaunchArgument(
             'mapping_backend',
