@@ -9,7 +9,10 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -18,7 +21,11 @@ def generate_launch_description() -> LaunchDescription:
     with open(os.path.join(share, 'config', 'scout_slam.yaml'), encoding='utf-8') as stream:
         base_parameters = yaml.safe_load(stream)['slam_toolbox']['ros__parameters']
     fleet_parameters = os.path.join(share, 'config', 'parallel_mapping.yaml')
-    actions = [Node(
+    room_only_fusion = LaunchConfiguration('room_only_fusion')
+    actions = [DeclareLaunchArgument(
+        'room_only_fusion', default_value='false', choices=['true', 'false'],
+        description='Merge only assigned rooms from Explorer grids and use the Scout for the corridor.',
+    ), Node(
         package='shared_mapping',
         executable='slam_frontend',
         name='slam_frontend',
@@ -57,7 +64,9 @@ def generate_launch_description() -> LaunchDescription:
         package='shared_mapping',
         executable='map_fusion',
         name='map_fusion',
-        parameters=[fleet_parameters],
+        parameters=[fleet_parameters, {
+            'room_only_fusion': ParameterValue(room_only_fusion, value_type=bool),
+        }],
         output='screen',
     ))
     return LaunchDescription(actions)

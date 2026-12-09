@@ -111,7 +111,10 @@ def compose(context: LaunchContext) -> list:
     if mapping_backend == 'scout_slam':
         actions.append(include('shared_mapping', 'scout_slam.launch.py'))
     elif mapping_backend == 'parallel_slam':
-        actions.append(include('shared_mapping', 'parallel_slam.launch.py'))
+        actions.append(include(
+            'shared_mapping', 'parallel_slam.launch.py',
+            room_only_fusion='true' if dispatch_entrances else 'false',
+        ))
     if dispatch_entrances:
         actions.extend(create_entrance_dispatch_actions())
 

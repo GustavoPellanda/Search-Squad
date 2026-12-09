@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,11 +14,95 @@
 
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <squad_interfaces/msg/entrance_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
+
+namespace
+{
+constexpr double DOOR_SEAL_MARGIN = 0.20;  // Metres for wall depth and jamb uncertainty.
+constexpr double CORRIDOR_SEED_DEPTH = 0.75;
+constexpr double ROOM_SEED_DEPTH = 0.60;
+constexpr int MAX_FREE_OCCUPANCY = 35;
+
+struct Doorway
+{
+    double x;
+    double y;
+    double inward_x;
+    double inward_y;
+    double half_width;
+
+    double depth(double map_x, double map_y) const
+    {
+        return (map_x - x) * inward_x + (map_y - y) * inward_y;
+    }
+
+    double lateral(double map_x, double map_y) const
+    {
+        return -(map_x - x) * inward_y + (map_y - y) * inward_x;
+    }
+};
+
+// Index cells in the axis-aligned output raster in map coordinates.
+class Raster
+{
+    public:
+
+    explicit Raster(const nav_msgs::msg::MapMetaData & info)
+        : width_(info.width), height_(info.height), resolution_(info.resolution),
+          origin_x_(info.origin.position.x), origin_y_(info.origin.position.y) {}
+
+    int index(double x, double y) const;
+    std::pair<double, double> center(int cell) const;
+    std::array<int, 4> neighbors(int cell) const;
+
+    private:
+
+    int width_;
+    int height_;
+    double resolution_;
+    double origin_x_;
+    double origin_y_;
+};
+
+
+// Convert map coordinates to a cell, reporting points outside the shared grid:
+int Raster::index(double x, double y) const
+{
+    const double column = std::floor((x - origin_x_) / resolution_);
+    const double row = std::floor((y - origin_y_) / resolution_);
+    if(!std::isfinite(column) || !std::isfinite(row) ||
+        column < 0 || column >= width_ || row < 0 || row >= height_) return -1;
+    return int(row) * width_ + int(column);
+}
+
+
+std::pair<double, double> Raster::center(int cell) const
+{
+    return {origin_x_ + (cell % width_ + 0.5) * resolution_,
+            origin_y_ + (cell / width_ + 0.5) * resolution_};
+}
+
+
+// Use edge-sharing connectivity so a flood cannot pass diagonally through a corner:
+std::array<int, 4> Raster::neighbors(int cell) const
+{
+    const int column = cell % width_;
+    const int row = cell / width_;
+    return {column > 0 ? cell - 1 : -1, column + 1 < width_ ? cell + 1 : -1,
+            row > 0 ? cell - width_ : -1, row + 1 < height_ ? cell + width_ : -1};
+}
+
+
+bool is_free(int8_t value)
+{
+    return value >= 0 && value <= MAX_FREE_OCCUPANCY;
+}
+}
 
 /*
 Compose independently optimized local SLAM grids into the sole structural /map.
@@ -25,7 +110,8 @@ Each input replaces its previous snapshot. Every output starts unknown and is
 rebuilt from the latest complete snapshots, so changed local maps do not leave
 permanently accumulated pixels behind. A temporarily stale source keeps its last
 registered structure while current inputs continue mapping. Alignment comes from TF.
-This conservative raster fusion does not optimize trajectories between robots.
+In the dispatched mission, Scout supplies the corridor and Explorer grids
+contribute measured cells connected to reserved doorways on the room side.
 */
 class MapFusion : public rclcpp::Node
 {
@@ -44,15 +130,22 @@ class MapFusion : public rclcpp::Node
         tf2::Transform map_from_grid;
         std::size_t known = 0;
         bool fresh = false;
+        std::vector<Doorway> rooms;
+        rclcpp::Subscription<squad_interfaces::msg::EntranceArray>::SharedPtr rooms_subscription;
     };
 
     void receive_map(nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid, std::size_t index);
+    void receive_rooms(squad_interfaces::msg::EntranceArray::ConstSharedPtr rooms, std::size_t index);
     bool validate_map(const nav_msgs::msg::OccupancyGrid & grid, const Source & source) const;
     void compose_map();
     bool prepare_sources();
     void register_pending_map(Source & source, const rclcpp::Time & current_time);
     bool allocate_shared_grid(nav_msgs::msg::OccupancyGrid & result);
-    void project_source(const Source & source, nav_msgs::msg::OccupancyGrid & result) const;
+    void project_source(const Source & source, const nav_msgs::msg::MapMetaData & info,
+        std::vector<int8_t> & cells) const;
+    std::vector<uint8_t> scout_corridor(const nav_msgs::msg::OccupancyGrid & scout) const;
+    void merge_rooms(const Source & source, const std::vector<uint8_t> & corridor,
+        nav_msgs::msg::OccupancyGrid & result) const;
     void publish_status(bool usable);
 
     std::vector<Source> sources_;
@@ -60,6 +153,7 @@ class MapFusion : public rclcpp::Node
     double resolution_ = 0.05;
     double map_timeout_ = 3.0;
     std::size_t max_cells_ = 2000000;
+    bool room_only_fusion_ = false;
     bool dirty_ = true;
     bool has_complete_map_ = false;
     tf2_ros::Buffer buffer_;
@@ -80,6 +174,7 @@ MapFusion::MapFusion() : Node("map_fusion"), buffer_(get_clock()), listener_(buf
     }
     resolution_ = declare_parameter("resolution", 0.05);
     map_timeout_ = declare_parameter("map_timeout", 3.0);
+    room_only_fusion_ = declare_parameter("room_only_fusion", false);
     const int max_cells = declare_parameter("max_cells", 2000000);
     if(!std::isfinite(resolution_) || resolution_ < 0.02 || resolution_ > 0.2 ||
         !std::isfinite(map_timeout_) || map_timeout_ <= 0.0 || max_cells < 100) {
@@ -95,6 +190,16 @@ MapFusion::MapFusion() : Node("map_fusion"), buffer_(get_clock()), listener_(buf
                 receive_map(grid, index);
             }
         ));
+        if(room_only_fusion_ && index != 0) {
+            sources_[index].rooms_subscription =
+                create_subscription<squad_interfaces::msg::EntranceArray>(
+                    "/" + names[index] + "/mapping_rooms",
+                    rclcpp::QoS(1).reliable().transient_local(),
+                    [this, index](squad_interfaces::msg::EntranceArray::ConstSharedPtr rooms) {
+                        receive_rooms(rooms, index);
+                    }
+                );
+        }
     }
     map_publisher_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
         "/map", rclcpp::QoS(1).reliable().transient_local()
@@ -126,6 +231,32 @@ void MapFusion::receive_map(
 }
 
 
+// Accept a complete retained snapshot of the reserved entrances in the shared frame:
+void MapFusion::receive_rooms(
+    squad_interfaces::msg::EntranceArray::ConstSharedPtr rooms, std::size_t index
+)
+{
+    if(rooms->header.frame_id != "map") return;
+    std::vector<Doorway> doorways;
+    for(const auto & entrance : rooms->entrances) {
+        const auto & position = entrance.pose.position;
+        const auto & rotation = entrance.pose.orientation;
+        const double length_squared = rotation.z * rotation.z + rotation.w * rotation.w;
+        if(entrance.header.frame_id != "map" || !std::isfinite(position.x) ||
+            !std::isfinite(position.y) || !std::isfinite(entrance.width) ||
+            entrance.width <= 0.0 || !std::isfinite(length_squared) ||
+            std::abs(length_squared - 1.0) > 0.01 ||
+            !(std::abs(rotation.x) <= 0.001 && std::abs(rotation.y) <= 0.001)) return;
+        const double yaw = 2.0 * std::atan2(rotation.z, rotation.w);
+        doorways.push_back({position.x, position.y, std::cos(yaw), std::sin(yaw),
+                            entrance.width / 2.0});
+    }
+    sources_[index].rooms = std::move(doorways);
+    dirty_ = true;
+}
+
+
+// Validate geometry before the local grid can contribute to the shared raster:
 bool MapFusion::validate_map(
     const nav_msgs::msg::OccupancyGrid & grid, const Source & source
 ) const
@@ -167,7 +298,18 @@ void MapFusion::compose_map()
         publish_status(false);
         return;
     }
-    for(const auto & source : sources_) project_source(source, result);
+    if(room_only_fusion_) {
+        project_source(sources_.front(), result.info, result.data);
+        const auto corridor = scout_corridor(result);
+        if(!corridor.empty()) {
+            for(std::size_t index = 1; index < sources_.size(); ++index) {
+                merge_rooms(sources_[index], corridor, result);
+            }
+        }
+    }
+    else {
+        for(const auto & source : sources_) project_source(source, result.info, result.data);
+    }
     map_publisher_->publish(result);
     has_complete_map_ = true;
     publish_status(true);
@@ -282,28 +424,126 @@ bool MapFusion::allocate_shared_grid(nav_msgs::msg::OccupancyGrid & result)
 }
 
 
+// Sample source evidence at each output cell center using its registered grid transform:
 void MapFusion::project_source(
-    const Source & source, nav_msgs::msg::OccupancyGrid & result
+    const Source & source, const nav_msgs::msg::MapMetaData & info,
+    std::vector<int8_t> & cells
 ) const
 {
     const auto & grid = *source.grid;
     const auto grid_from_map = source.map_from_grid.inverse();
-    for(uint32_t row = 0; row < result.info.height; ++row) {
-        for(uint32_t column = 0; column < result.info.width; ++column) {
+    for(uint32_t row = 0; row < info.height; ++row) {
+        for(uint32_t column = 0; column < info.width; ++column) {
             // Sample the source cell covering this output center. Forward projection
             // of source centers leaves holes and duplicates when maps are rotated.
             const auto center = grid_from_map * tf2::Vector3(
-                result.info.origin.position.x + (column + 0.5) * resolution_,
-                result.info.origin.position.y + (row + 0.5) * resolution_, 0.0
+                info.origin.position.x + (column + 0.5) * resolution_,
+                info.origin.position.y + (row + 0.5) * resolution_, 0.0
             );
             const int x = static_cast<int>(std::floor(center.x() / grid.info.resolution));
             const int y = static_cast<int>(std::floor(center.y() / grid.info.resolution));
             if(x < 0 || y < 0 || x >= static_cast<int>(grid.info.width) ||
                 y >= static_cast<int>(grid.info.height)) continue;
-            auto & target = result.data[column + row * result.info.width];
+            auto & target = cells[column + row * info.width];
             // Conservative independent-map fusion: occupied wins over free.
             // Start over for every composition; repeated grids do not increase confidence.
             target = std::max(target, grid.data[x + y * grid.info.width]);
+        }
+    }
+}
+
+
+// Trace Scout-observed corridor floor from the outside of reserved doors:
+std::vector<uint8_t> MapFusion::scout_corridor(
+    const nav_msgs::msg::OccupancyGrid & scout
+) const
+{
+    std::vector<Doorway> doors;
+    for(const auto & source : sources_) {
+        doors.insert(doors.end(), source.rooms.begin(), source.rooms.end());
+    }
+    if(doors.empty()) return {};
+
+    const Raster raster(scout.info);
+    std::vector<uint8_t> sealed(scout.data.size(), false);
+    const double seal_margin = DOOR_SEAL_MARGIN + resolution_ / std::sqrt(2.0);
+    for(std::size_t cell = 0; cell < sealed.size(); ++cell) {
+        const auto [x, y] = raster.center(cell);
+        // Seal finite openings for the flood only. The output keeps the actual doorway.
+        sealed[cell] = std::any_of(doors.begin(), doors.end(),
+            [x, y, seal_margin](const Doorway & door) {
+                return std::abs(door.depth(x, y)) <= seal_margin &&
+                    std::abs(door.lateral(x, y)) <= door.half_width + seal_margin;
+            });
+    }
+
+    std::vector<uint8_t> corridor(scout.data.size(), false);
+    std::vector<int> pending;
+    const auto enqueue = [&](int cell) {
+        if(cell < 0 || sealed[cell] || corridor[cell] || !is_free(scout.data[cell])) return;
+        corridor[cell] = true;
+        pending.push_back(cell);
+    };
+    for(const auto & door : doors) {
+        // Check a short strip outside each threshold for measured corridor floor.
+        for(double depth = seal_margin + resolution_; depth <= CORRIDOR_SEED_DEPTH;
+            depth += resolution_) {
+            for(double side : {0.0, -door.half_width / 2.0, door.half_width / 2.0}) {
+                enqueue(raster.index(door.x - depth * door.inward_x - side * door.inward_y,
+                                     door.y - depth * door.inward_y + side * door.inward_x));
+            }
+        }
+    }
+    if(pending.empty()) return {};
+    for(std::size_t index = 0; index < pending.size(); ++index) {
+        for(const int neighbor : raster.neighbors(pending[index])) enqueue(neighbor);
+    }
+    return corridor;
+}
+
+
+// Merge measured room floor and the surfaces bordering it, without crossing the corridor:
+void MapFusion::merge_rooms(
+    const Source & source, const std::vector<uint8_t> & corridor,
+    nav_msgs::msg::OccupancyGrid & result
+) const
+{
+    if(source.rooms.empty()) return;
+    std::vector<int8_t> observed(result.data.size(), -1);
+    project_source(source, result.info, observed);
+    const Raster raster(result.info);
+    const double cell_margin = resolution_ / std::sqrt(2.0);
+    for(const auto & door : source.rooms) {
+        std::vector<uint8_t> accepted(observed.size(), false);
+        std::vector<int> floor;
+        const auto accept = [&](int cell) {
+            if(cell < 0 || corridor[cell] || accepted[cell] || observed[cell] < 0) return;
+            const auto [x, y] = raster.center(cell);
+            const double depth = door.depth(x, y);
+            if(depth <= cell_margin) return;
+            accepted[cell] = true;
+
+            // Preserve measured free floor across the aperture where a shifted wall
+            // from the Explorer could otherwise close the Scout's opening.
+            const bool in_opening = depth <= DOOR_SEAL_MARGIN + cell_margin &&
+                std::abs(door.lateral(x, y)) <= door.half_width;
+            if(!(in_opening && is_free(result.data[cell]))) {
+                result.data[cell] = std::max(result.data[cell], observed[cell]);
+            }
+            if(is_free(observed[cell])) floor.push_back(cell);
+        };
+
+        // Start on measured floor just inside the opening. Grow through only
+        // edge-connected free cells, and include the measured surfaces they touch.
+        for(double depth = resolution_; depth <= ROOM_SEED_DEPTH; depth += resolution_) {
+            for(double side : {0.0, -door.half_width / 2.0, door.half_width / 2.0}) {
+                const int seed = raster.index(door.x + depth * door.inward_x - side * door.inward_y,
+                                              door.y + depth * door.inward_y + side * door.inward_x);
+                if(seed >= 0 && is_free(observed[seed])) accept(seed);
+            }
+        }
+        for(std::size_t index = 0; index < floor.size(); ++index) {
+            for(const int neighbor : raster.neighbors(floor[index])) accept(neighbor);
         }
     }
 }

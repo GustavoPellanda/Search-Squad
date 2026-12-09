@@ -2,6 +2,8 @@ entrance_dispatcher:
   ros__parameters:
     # Eligible explorers; detected entrances are queued independently of robot names.
     robots: [explorer_1, explorer_2]
+    # Match the first doorway to the starting side of the two-Explorer formation.
+    prefer_starting_side: true
     # The dispatcher also checks all configured explorers at a doorway.
     traffic_robots: [scout]
     passage_robot_distance: 0.40

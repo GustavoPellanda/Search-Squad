@@ -11,6 +11,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(squad_interfaces REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -18,7 +19,7 @@ add_executable(slam_frontend src/slam_frontend.cpp)
 ament_target_dependencies(slam_frontend rclcpp gazebo_msgs sensor_msgs geometry_msgs
   std_msgs tf2 tf2_ros tf2_geometry_msgs)
 add_executable(map_fusion src/map_fusion.cpp)
-ament_target_dependencies(map_fusion rclcpp nav_msgs geometry_msgs std_msgs
+ament_target_dependencies(map_fusion rclcpp nav_msgs geometry_msgs std_msgs squad_interfaces
   tf2 tf2_ros tf2_geometry_msgs)
 install(TARGETS slam_frontend map_fusion DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})

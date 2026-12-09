@@ -84,6 +84,8 @@ class EntranceDispatcher : public rclcpp::Node
         std::chrono::steady_clock::time_point last_state_reply{};
         std::chrono::steady_clock::time_point handover_started_at{};
         std::string retry_reason;
+        squad_interfaces::msg::EntranceArray mapping_rooms;
+        rclcpp::Publisher<squad_interfaces::msg::EntranceArray>::SharedPtr mapping_rooms_publisher;
         rclcpp_action::Client<Navigate>::SharedPtr navigation;
         rclcpp_action::Client<Explore>::SharedPtr exploration;
         rclcpp::Client<GetState>::SharedPtr navigator_state;
@@ -99,6 +101,7 @@ class EntranceDispatcher : public rclcpp::Node
     void costmap_callback(std::size_t index, nav_msgs::msg::OccupancyGrid::ConstSharedPtr message);
     void dispatch_loop();
     void assign_next_room(std::size_t index);
+    void publish_mapping_room(Assignment & assignment, const Entrance & entrance);
     void request_navigator_state(std::size_t index);
     void navigator_state_callback(
         std::size_t index, rclcpp::Client<GetState>::SharedFuture response
@@ -139,6 +142,7 @@ class EntranceDispatcher : public rclcpp::Node
     double approach_goal_tolerance_ = 0.0;
     double passage_robot_distance_ = 0.0;
     int rooms_per_explorer_ = 0;
+    bool prefer_starting_side_ = false;
     std::size_t expected_rooms_ = 0;
     bool scout_finished_ = false;
     bool mission_result_published_ = false;
@@ -182,6 +186,7 @@ void EntranceDispatcher::read_parameters()
     approach_goal_tolerance_ = declare_parameter("approach_goal_tolerance", 0.12);
     passage_robot_distance_ = declare_parameter("passage_robot_distance", 0.40);
     rooms_per_explorer_ = declare_parameter("rooms_per_explorer", 0);
+    prefer_starting_side_ = declare_parameter("prefer_starting_side", false);
     const auto expected_rooms = declare_parameter("expected_rooms", 0);
     if(expected_rooms < 0) {
         throw std::invalid_argument("expected_rooms cannot be negative");
@@ -251,6 +256,9 @@ void EntranceDispatcher::initialize_communication()
     );
     for(std::size_t index = 0; index < assignments_.size(); ++index) {
         auto & assignment = assignments_[index];
+        assignment.mapping_rooms_publisher = create_publisher<squad_interfaces::msg::EntranceArray>(
+            assignment.robot + "/mapping_rooms", rclcpp::QoS(1).reliable().transient_local()
+        );
         assignment.navigation = rclcpp_action::create_client<Navigate>(
             this, assignment.robot + "/navigate_to_pose"
         );
@@ -407,7 +415,7 @@ void EntranceDispatcher::dispatch_loop()
 }
 
 
-// Reserve the first currently projected pending door before issuing its approach goal:
+// Reserve the first eligible observed door before issuing its approach goal:
 void EntranceDispatcher::assign_next_room(std::size_t index)
 {
     auto & assignment = assignments_[index];
@@ -420,8 +428,28 @@ void EntranceDispatcher::assign_next_room(std::size_t index)
     if(!navigator_is_ready(assignment)) return;
     const auto position = robot_position(assignment.robot);
     if(!position) return;
+
+    // Compare both stationary starting poses even if the peer's Nav2 is still starting.
+    // After the first reservation the other explorer can take the next door in the queue.
+    std::optional<geometry_msgs::msg::Point> peer_start;
+    if(prefer_starting_side_ && next_visit_number_ == 0 && assignments_.size() == 2) {
+        const auto & peer = assignments_[1 - index];
+        peer_start = robot_position(peer.robot);
+        if(!peer_start) return;
+    }
+
     const auto can_approach = [&](const Room & room) {
         if(!eligible(room, assignment)) return false;
+        if(peer_start) {
+            // Project the map-frame separation onto the door's inward normal.
+            // A negative projection places the peer farther toward this room's side.
+            const auto & rotation = room.entrance->pose.orientation;
+            const double inward_yaw = 2.0 * std::atan2(rotation.z, rotation.w);
+            const double separation_toward_room =
+                (position->x - peer_start->x) * std::cos(inward_yaw) +
+                (position->y - peer_start->y) * std::sin(inward_yaw);
+            if(separation_toward_room < 0.0) return false;
+        }
         const auto approach = calculate_goal(*room.entrance, -approach_distance_);
         return approach_is_observed(assignment, *position, approach.pose.position);
     };
@@ -449,7 +477,22 @@ void EntranceDispatcher::assign_next_room(std::size_t index)
     assignment.room_index = static_cast<std::size_t>(pending - rooms_.begin());
     assignment.visit_number = ++next_visit_number_;
     assignment.visit_id = pending->id + "/" + std::to_string(assignment.visit_number);
+    publish_mapping_room(assignment, *pending->entrance);
     send_assignment(index, approach);
+}
+
+
+// Retain each reserved doorway so previous room contributions survive reassignment:
+void EntranceDispatcher::publish_mapping_room(Assignment & assignment, const Entrance & entrance)
+{
+    auto & snapshot = assignment.mapping_rooms;
+    const auto existing = std::find_if(snapshot.entrances.begin(), snapshot.entrances.end(),
+        [&entrance](const Entrance & room) { return room.id == entrance.id; });
+    if(existing == snapshot.entrances.end()) snapshot.entrances.push_back(entrance);
+    else *existing = entrance;
+    snapshot.header.frame_id = "map";
+    snapshot.header.stamp = now();
+    assignment.mapping_rooms_publisher->publish(snapshot);
 }
 
 
