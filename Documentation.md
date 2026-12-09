@@ -139,7 +139,7 @@ The entrance dispatcher assigns the rooms found by the Scout to the Explorers. I
 
 The dispatcher keeps the rooms in the order in which the entrances first appeared. While a room is pending, it uses the latest pose published for that entrance. If the entrance disappears from an update, the room keeps its place in the queue and waits for a valid pose to appear again.
 
-The dispatcher checks the Explorers in the order given by `entrance_dispatch.yaml`, with `explorer_1` before `explorer_2`. An Explorer can take a room if it is available, its Nav2 is active, its navigation action is ready and it has a recent transform from its base to `map`. It gets the first pending room with a valid entrance pose. If both Explorers are ready and two doors are waiting, Explorer 1 takes the first and Explorer 2 takes the second. A later door can go to whichever Explorer becomes available first.
+The dispatcher checks the Explorers in the order given by `entrance_dispatch.yaml`, with `explorer_1` before `explorer_2`. An Explorer can take a room if it is available, its Nav2 is active, its navigation action is ready and it has a recent transform from its base to `map`. It looks for the first pending room with a valid entrance pose and an observed approach. For the first reservation, the dispatcher compares both robots' starting positions along the direction into the room and gives preference to the Explorer on that side. For later rooms, it prefers an eligible Explorer that has completed fewer than two visits when both can take the room.
 
 Before sending the first goal, the dispatcher reserves the room so the other robot cannot take it. It keeps the doorway geometry used for that visit and creates a task ID by joining the entrance ID and a fleet-wide visit number. For example, `entrance_2/3` identifies the third assignment made by the dispatcher and refers to entrance 2. The same ID follows the robot from the approach through the exit.
 
@@ -147,12 +147,15 @@ The dispatcher sends the goals in this order:
 
 1. **Approach.** It takes the center of the doorway and moves the goal 0.55 m back toward the corridor, along the line that points into the room. The goal is a position and orientation in `map`, with the robot facing into the room. The dispatcher sends it through `/<explorer>/navigate_to_pose`. The navigation supervisor forwards the goal to Nav2, which calculates and follows the route.
 2. **Entry.** After the Explorer reaches the approach pose, the dispatcher waits for the supervisor to report `WAITING_FOR_TASK`. It looks for an observed, traversable point 0.40 m inside the room using that Explorer's global costmap. It tests the point aligned with the center of the door first, then tries small offsets along the wall while keeping a margin from the door edges. It sends the chosen pose through the same navigation action.
-3. **Room visit.** After the Explorer reaches the entry pose and the supervisor is ready again, the dispatcher sends `/<explorer>/explore_room`. The goal contains the task ID, the pose at the center of the doorway, the doorway width and the two poses used for the approach and entry. The room explorer runs the visit and returns through the same door.
+3. **Room exploration.** After the Explorer reaches the entry pose and the supervisor is ready again, the dispatcher sends `/<explorer>/explore_room`. The goal contains the task ID, the pose at the center of the doorway, the doorway width and the two poses used for the approach and entry. The room explorer maps the room from observation points and returns through the same door.
 
-The dispatcher checks that each action response still belongs to the active visit and stage before updating them. A successful room action must also report `returned` and `passage_clear` before the dispatcher marks the room as visited and frees the Explorer to take another one. If the assignment fails, the room stays linked to that visit and the Explorer remains unavailable.
+The dispatcher checks that each action response still belongs to the active visit and stage before updating them. A successful room action must also report `returned` and `passage_clear` before the dispatcher marks the room as visited and frees the Explorer to take another one. A failed approach can go back into the queue once the supervisor has stopped the robot, its pose confirms it is outside the doorway and another Explorer is eligible to try it. A failed entry or an unconfirmed exit keeps the reservation linked to the visit.
 
 - Publishes assignment and visit events on `/fleet/events`, with the robot name, task ID and stage.
-- Publishes `MISSION_FINISHED` on `/fleet/mission_result` when an expected room count is configured, the Scout has finished and all expected visits have confirmed exits. The mapping result can still be `PARTIAL` when the physical visits are complete.
+- Publishes each Explorer's list of assigned doors on `/<explorer>/mapping_rooms` for map fusion. The list keeps the previous doors when the Explorer receives another room.
+- Publishes `MISSION_FINISHED` on `/fleet/mission_result` when the Scout has finished and all four expected visits have confirmed exits. The number of expected rooms is configurable. The fleet mapping result is `MAPPED` if every room reports `MAPPED` and `PARTIAL` otherwise.
+
+In the December 9 demonstration, the two Explorers completed four visits with confirmed exits. Each room reported `PARTIAL / NO_MAPPING_PROGRESS`, so the fleet reported `MISSION_FINISHED / PARTIAL`.
 
 
 
@@ -200,19 +203,20 @@ This plugin reads the robot's `scan` topic for the Nav2 costmaps. It keeps one p
 ### room_explorer node
 
 - Receives `/<explorer>/explore_room` (`squad_interfaces/action/ExploreRoom`) with the task ID, the doorway pose and width, and the approach and entry poses.
-- Subscribes to `/map`, `/<explorer>/scan` and `/<explorer>/control_lease`. It uses TF to check where the robot is relative to the doorway.
+- Subscribes to `/map`, `/<explorer>/scan` and `/<explorer>/control_lease`. In the default mission it also checks updates on `/<explorer>/local_map`. It uses TF to check where the robot is relative to the doorway.
 
 In the default mission, the dispatcher sends the task after Nav2 reaches the entry pose. The node checks that the robot is inside the door and close to that pose, then records the doorway in the robot's encoder odometry frame. It asks the navigation supervisor for the control modes it needs during the visit.
 
-1. **Advance.** The reactive controller requests straight motion into the room. The advance ends after 0.50 m of inward progress, 8 seconds of advancing, or when the heading no longer points far enough into the room.
-2. **Observe.** The robot holds its heading and stays still for 18 seconds by default. Its 360-degree LiDAR keeps sending scans to the mapping system during this time.
-3. **Exit.** The node publishes reverse steering requests on `/<explorer>/room_retreat` to guide the robot back through the doorway. It checks the robot's position against the doorway in both `map` and encoder odometry. The passage is clear when both estimates place the robot far enough into the corridor.
+1. **Observe.** The Explorer stops and waits for a new scan and a newer update to the shared map. In the default mission it also waits for its own SLAM map to update. `RoomGeometry` temporarily seals the doorway in its analysis and follows the free floor connected to the entry pose. It groups the edges between free and unknown space into frontiers.
+2. **Explore.** The node chooses a reachable position on known floor from which the LiDAR can observe a frontier. It plans a route with clearance from walls and obstacles, converts the waypoints from `map` to encoder odometry, and sends motion requests to the reactive controller. It stops at the observation point and checks the updated map again.
+3. **Decide when to return.** The node reports `MAPPED` after four fresh map checks meet its completion criterion. It looks for a bounded room with no relevant frontiers left or at least 95% estimated coverage by default. The estimate uses the free and unknown floor inside the observed room and accounts for floor that becomes disconnected after a SLAM update. If exploration ends with unresolved space, such as after a timeout or a period without enough mapping progress, it reports `PARTIAL`.
+4. **Return and exit.** The node plans a route back to the same doorway over observed floor. If it needs to replan, it can use checkpoints from the path it actually travelled. It aligns with the opening and checks that the robot is clear of the doorway in both `map` and encoder odometry.
 
-After the supervisor acknowledges the release, the action reports `returned` and `passage_clear` to the dispatcher. The short visit reports mapping as `PARTIAL` even when the return succeeds. The separate `mode:=room` profile uses `RoomGeometry` to find frontiers, the edges between known free space and unknown cells, and chooses observation goals to reveal more of the room.
+After the supervisor acknowledges the release, the action reports `returned` and `passage_clear` along with the mapping result. The separate `mode:=room` profile uses the same exploration cycle and sends its own Nav2 approach and entry goals.
 
 ### reactive_controller node
 
-The controller uses the robot's LiDAR to measure clearance in front, to the left and to the right. During reactive roaming, it slows as the distance in front decreases. When the way ahead is blocked, it turns toward the side with more clearance and keeps that choice until the front is clear. During a brief room visit, the supervisor instead selects straight advance, hold or retreat. The controller checks that the scan and, in managed mode, the control lease are recent before requesting motion.
+The controller uses the robot's LiDAR to measure clearance in front, to the left and to the right. During reactive roaming, it slows as the distance in front decreases. When the way ahead is blocked, it turns toward the side with more clearance and keeps that choice until the front is clear. During room exploration and return, it receives stamped requests in the robot's base frame on `/<explorer>/room_motion` (`geometry_msgs/msg/TwistStamped`). It checks that the request, the scan and the supervisor's `room_motion` lease are recent before requesting movement.
 
 - Publishes `/<explorer>/cmd_vel_reactive` (`geometry_msgs/msg/Twist`). The command gate and Collision Monitor still check this velocity before it reaches the wheels.
 
@@ -228,14 +232,16 @@ The node reads `/<robot>/scan` and uses the initial poses and encoder TF to esti
 
 ### map_fusion node
 
-The node subscribes to all three `local_map` topics (`nav_msgs/msg/OccupancyGrid`). It takes the latest valid, recent grid from each robot and projects its known cells into a common grid in `map`. If two grids cover the same cell, the higher occupancy value wins. A cell stays unknown until at least one grid provides a value for it. The node uses the latest grids to compose each update, so an older version of a robot's map is replaced as that robot's SLAM refines it.
+The node subscribes to all three `local_map` topics (`nav_msgs/msg/OccupancyGrid`). It projects each robot's known cells into a common grid in `map` and recomposes it as the SLAM grids are updated. When multiple accepted values contribute to the same cell, the higher occupancy value wins.
+
+In the default mission, the Scout's grid supplies the corridor. The fusion node reads `/<explorer>/mapping_rooms` to find the doors assigned to each Explorer. Starting just inside each door, it follows connected free floor in that Explorer's grid and adds the observed floor and surfaces beside it. The fusion keeps the Scout's observed corridor floor and door openings clear and filters Explorer occupancy marks near the Scout's corridor walls to avoid adding a second wall line.
 
 - Publishes the fused grid on `/map` for navigation and visualization.
 - Publishes the status of each robot's contribution on `/mapping/contributions`.
 
 # Mission package
 
-`fleet.launch.py` is the main entry point used by `run_mission.sh`. It reads `fleet.yaml` for the spawn poses, starts Gazebo and gives each robot its own protection chain. In the default profile it also starts the Scout's corridor nodes, parallel SLAM and map fusion, supervised navigation and room visits for both Explorers, and the dispatcher.
+`fleet.launch.py` is the main entry point used by `run_mission.sh`. It reads `fleet.yaml` for the spawn poses, starts Gazebo and gives each robot its own protection chain. In the default profile it also starts the Scout's corridor nodes, parallel SLAM and map fusion, supervised navigation and frontier-based room exploration for both Explorers, and the dispatcher.
 
 ### mission_logger node
 

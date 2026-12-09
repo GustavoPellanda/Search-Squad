@@ -302,14 +302,15 @@ std::vector<int> RoomGeometry::neighbors(int cell, bool diagonal) const
 
 
 // Grow the interior from the entry, then group its unresolved boundary:
-RoomAnalysis RoomGeometry::analyze(const geometry_msgs::msg::Point & seed) const
+RoomAnalysis RoomGeometry::analyze(const Point & seed, bool room_side_only) const
 {
     RoomAnalysis result;
+    result.room_side_only = room_side_only;
     result.region.resize(map_.data.size(), 0);
     result.safe.resize(map_.data.size(), 0);
     result.wide.resize(map_.data.size(), 0);
     const int first = nearby_floor_seed(seed);
-    if(first < 0) return result;
+    if(first < 0 || (room_side_only && depth(point(first)) <= 0.0)) return result;
 
     // The free-space flood cannot cross the sealed aperture. Its other bounds
     // come from the map. Reaching the outside of the door indicates a leak.
@@ -330,6 +331,9 @@ RoomAnalysis RoomGeometry::analyze(const geometry_msgs::msg::Point & seed) const
         }
         for(const int neighbor : neighbors(cell)) {
             if(result.region[neighbor] || !free(neighbor) || door_cell(neighbor)) continue;
+            // A map leak can bypass the finite seal. For recovery, keep the
+            // connected floor on the inward side of the measured doorway plane.
+            if(room_side_only && depth(point(neighbor)) <= 0.0) continue;
             result.region[neighbor] = true;
             interior.push_back(neighbor);
         }
@@ -350,6 +354,7 @@ RoomAnalysis RoomGeometry::analyze(const geometry_msgs::msg::Point & seed) const
         if(adjacent.size() < GRID_DIRECTIONS.size()) frontier[cell] = true;
         for(const int neighbor : adjacent) {
             if(!unknown(neighbor) || door_cell(neighbor)) continue;
+            if(room_side_only && depth(point(neighbor)) <= 0.0) continue;
             if(wall_edge(cell, neighbor) || raster_hole(neighbor)) supported_gap = true;
             else frontier[cell] = true;
         }
@@ -590,19 +595,25 @@ ObservationPlan RoomGeometry::plan_observation(
             for(const auto & direction : GRID_DIRECTIONS) {
                 const double outward_x = direction[0];
                 const double outward_y = direction[1];
-                const int neighbor = index(boundary.x + resolution * outward_x,
-                    boundary.y + resolution * outward_y);
+                Point sample_position = boundary;
+                sample_position.x += resolution * outward_x;
+                sample_position.y += resolution * outward_y;
+                if(analysis.room_side_only && depth(sample_position) <= 0.0) continue;
+                const int neighbor = index(sample_position.x, sample_position.y);
                 if(neighbor >= 0 && (!unknown(neighbor) || door_cell(neighbor) ||
                     wall_edge(cell, neighbor) || raster_hole(neighbor))) continue;
-                double depth = resolution;
-                while(depth + resolution <= UNKNOWN_LOOKAHEAD) {
-                    const double lookahead = depth + resolution;
-                    const int lookahead_cell = index(boundary.x + lookahead * outward_x,
-                        boundary.y + lookahead * outward_y);
+                double unknown_depth = resolution;
+                while(unknown_depth + resolution <= UNKNOWN_LOOKAHEAD) {
+                    const double lookahead = unknown_depth + resolution;
+                    sample_position.x = boundary.x + lookahead * outward_x;
+                    sample_position.y = boundary.y + lookahead * outward_y;
+                    if(analysis.room_side_only && depth(sample_position) <= 0.0) break;
+                    const int lookahead_cell = index(sample_position.x, sample_position.y);
                     if(lookahead_cell >= 0 && !unknown(lookahead_cell)) break;
-                    depth = lookahead;
+                    unknown_depth = lookahead;
                 }
-                FrontierEdge edge{boundary, outward_x, outward_y, depth, edge_length * depth, {}};
+                FrontierEdge edge{boundary, outward_x, outward_y, unknown_depth,
+                    edge_length * unknown_depth, {}};
                 for(const auto & previous : observed) {
                     if(std::hypot(boundary.x - previous.x, boundary.y - previous.y) <= VIEW_RANGE &&
                         clear_segment(previous, boundary, analysis.region)) {

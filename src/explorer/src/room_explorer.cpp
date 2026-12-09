@@ -857,6 +857,12 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
         seed = pose.pose.position;
         analysis = geometry.analyze(seed);
     }
+    // A gap outside the finite doorway seal can mix the room and corridor.
+    // Continue planning on observed floor on the inward side of the doorway.
+    const bool corridor_connected = analysis.reaches_corridor;
+    if(corridor_connected) {
+        analysis = geometry.analyze(seed, true);
+    }
     frontier_count_ = analysis.frontiers.size();
     known_cells_ = analysis.known_cells;
     publish_markers(geometry, analysis);
@@ -873,7 +879,9 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     }
     const bool bounded = known_interior && !analysis.touches_extent && analysis.jambs_observed &&
         floor_area >= MIN_ROOM_AREA;
-    const bool closed = bounded && analysis.frontiers.empty();
+    // An empty frontier list from the restricted search cannot establish closure.
+    // The coverage flood still checks the full enclosure with its obstacle margin.
+    const bool closed = bounded && !corridor_connected && analysis.frontiers.empty();
     const auto coverage = bounded && !closed ? geometry.estimate_coverage(seed) : std::nullopt;
     // A SLAM revision can disconnect floor that the robot had already seen.
     // Keep the lost fraction in the estimate so a smaller room cannot raise it.
@@ -928,6 +936,10 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
         );
     }
     if(!plan.waypoints.empty()) {
+        if(corridor_connected) {
+            RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+                "Room connects to corridor in the map; continuing with an interior observation");
+        }
         unresolved_checks_ = 0;
         set_route(plan.waypoints, pose.pose, odometry);
         unknown_in_current_view_ = std::move(plan.unknown_in_view);
@@ -939,6 +951,7 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
     }
     if(++unresolved_checks_ >= UNRESOLVED_MAPS) {
         const bool new_scan_may_help = (known_interior && !analysis.frontiers.empty()) ||
+            (corridor_connected && odometric_doorway_depth(odometry.position) > clearance_) ||
             (!analysis.seed_valid && odometric_doorway_depth(odometry.position) > clearance_);
         if(new_scan_may_help && !swept_without_a_target_) {
             // A stopped SLAM may publish the same evidence at new timestamps.
@@ -949,11 +962,11 @@ void RoomExplorer::evaluate_room(const StampedPose & pose, const Pose & odometry
             transition(Stage::SWEEP, "Acquiring a new scan before retrying unresolved frontiers");
         }
         else {
-            if(!known_interior || analysis.touches_extent) {
+            if(!known_interior || corridor_connected || analysis.touches_extent) {
                 RCLCPP_WARN(get_logger(), "Room region uncertain: seed_valid=%d corridor=%d edge=%d",
-                    analysis.seed_valid, analysis.reaches_corridor, analysis.touches_extent);
+                    analysis.seed_valid, corridor_connected, analysis.touches_extent);
             }
-            begin_return(known_interior && !analysis.frontiers.empty() ?
+            begin_return(!corridor_connected && known_interior && !analysis.frontiers.empty() ?
                 "UNRESOLVED_FRONTIERS" : "REGION_UNCERTAIN");
         }
     }

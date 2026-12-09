@@ -22,6 +22,7 @@ struct RoomAnalysis {
     bool seed_valid = false;
     bool reaches_corridor = false;
     bool jambs_observed = false;
+    bool room_side_only = false;
 };
 
 // Weights and measured travel used only to rank observation routes in map.
@@ -50,7 +51,7 @@ class RoomGeometry
         double doorway_width,                               // Observed clear opening, metres.
         double clearance                                    // Planning circle radius, metres.
     );
-    RoomAnalysis analyze(const geometry_msgs::msg::Point & seed) const;
+    RoomAnalysis analyze(const geometry_msgs::msg::Point & seed, bool room_side_only = false) const;
     std::optional<double> estimate_coverage(const geometry_msgs::msg::Point & seed) const;
     ObservationPlan plan_observation(
         const RoomAnalysis & analysis,
