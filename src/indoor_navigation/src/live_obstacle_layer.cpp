@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -26,6 +27,12 @@ class LiveObstacleLayer : public nav2_costmap_2d::ObstacleLayer
     void deactivate() override;
 
     private:
+
+    // Retry TF on a wall timer, but judge scan freshness in the node's ROS time.
+    static constexpr std::chrono::milliseconds TRANSFORM_RETRY_PERIOD{20};
+    static constexpr double MAX_SCAN_AGE_SECONDS = 0.5;
+    static constexpr double MAX_FUTURE_SKEW_SECONDS = 0.05;
+    static constexpr std::size_t MINIMUM_SCAN_RAYS = 180;
 
     void receive_scan(sensor_msgs::msg::LaserScan::ConstSharedPtr message);
     void integrate_pending();
@@ -72,7 +79,7 @@ void LiveObstacleLayer::onInitialize()
         options
     );
     timer_ = node->create_wall_timer(
-        std::chrono::milliseconds(20),
+        TRANSFORM_RETRY_PERIOD,
         std::bind(&LiveObstacleLayer::integrate_pending, this),
         callback_group_
     );
@@ -101,7 +108,7 @@ void LiveObstacleLayer::receive_scan(sensor_msgs::msg::LaserScan::ConstSharedPtr
 {
     if(!active_ || pending_) return;
     if(message->header.stamp.sec < 0 || message->header.stamp.nanosec >= 1000000000U ||
-        message->ranges.size() < 180 || message->header.frame_id.empty()) return;
+        message->ranges.size() < MINIMUM_SCAN_RAYS || message->header.frame_id.empty()) return;
     const bool valid_angles = std::isfinite(message->angle_min) &&
         std::isfinite(message->angle_increment) && message->angle_increment > 0.0;
     const bool valid_ranges = std::isfinite(message->range_min) &&
@@ -118,17 +125,21 @@ void LiveObstacleLayer::integrate_pending()
     if(!active_ || !pending_) return;
     const auto node = node_.lock();
     if(!node) return;
-    const double age = (node->now() - rclcpp::Time(pending_->header.stamp)).seconds();
-    if(age > 0.5 || age < -0.05) {
+    const auto stamp = rclcpp::Time(pending_->header.stamp);
+    const double age = (node->now() - stamp).seconds();
+    if(age > MAX_SCAN_AGE_SECONDS || age < -MAX_FUTURE_SKEW_SECONDS) {
         pending_.reset();
         return;
     }
-    const auto stamp = rclcpp::Time(pending_->header.stamp);
+
+    // Nav2 projects rays from the scan frame and can use a separate configured
+    // sensor origin to clear the costmap. Both transforms must match the scan time.
     if(!tf_->canTransform(global_frame_, pending_->header.frame_id, stamp)) return;
     if(!sensor_frame_.empty() &&
         !tf_->canTransform(global_frame_, sensor_frame_, stamp)) return;
     const auto scan = pending_;
     pending_.reset();
+    // This standard callback keeps clear-space evidence from beams with no return.
     if(inf_is_valid_) laserScanValidInfCallback(scan, observation_buffers_.front());
     else laserScanCallback(scan, observation_buffers_.front());
 }

@@ -139,6 +139,15 @@ def compose(context: LaunchContext) -> list:
         ))
 
     actions.extend(create_logging_actions(log_file, terminal_enabled))
+    if dispatch_entrances and (gui == 'true' or rviz_enabled):
+        # Subscribe at startup; the window opens only after the dispatcher confirms completion.
+        actions.append(Node(
+            package='mission',
+            executable='mission_map_viewer',
+            parameters=[{'use_sim_time': True}],
+            remappings=[('mission_result', '/fleet/mission_result')],
+            output='screen',
+        ))
     if rviz_enabled:
         view_robot = 'explorer_1' if fleet_navigation else robot
         actions.append(create_rviz_node(view_robot, mission_share, mode, mapping_backend))
@@ -221,7 +230,11 @@ def create_entrance_dispatch_actions() -> list:
         parameters=[os.path.join(
             get_package_share_directory('dispatcher'), 'config', 'entrance_dispatch.yaml'
         ), {'use_sim_time': True}],
-        remappings=[('entrances', '/fleet/entrances'), ('events', '/fleet/events')],
+        remappings=[
+            ('entrances', '/fleet/entrances'),
+            ('events', '/fleet/events'),
+            ('mission_result', '/fleet/mission_result'),
+        ],
         output='screen',
     )
     return actions + [dispatcher]

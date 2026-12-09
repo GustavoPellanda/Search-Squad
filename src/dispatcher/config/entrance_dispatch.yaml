@@ -7,6 +7,9 @@ entrance_dispatcher:
     passage_robot_distance: 0.40
     # Prefer explorers below this quota when more than one can take a room.
     rooms_per_explorer: 2
+    # The four-room world is complete after every expected door is visited and cleared.
+    # Set to zero for a profile with no predefined visit count.
+    expected_rooms: 4
     approach_distance: 0.55
     # Match the NavFn goal tolerance used by the canonical profile.
     approach_goal_tolerance: 0.12
