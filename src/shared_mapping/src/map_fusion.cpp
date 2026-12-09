@@ -27,6 +27,7 @@ constexpr double DOOR_SEAL_MARGIN = 0.20;  // Metres for wall depth and jamb unc
 constexpr double CORRIDOR_SEED_DEPTH = 0.75;
 constexpr double ROOM_SEED_DEPTH = 0.60;
 constexpr int MAX_FREE_OCCUPANCY = 35;
+constexpr int MIN_WALL_OCCUPANCY = 65;
 
 struct Doorway
 {
@@ -57,6 +58,7 @@ class Raster
           origin_x_(info.origin.position.x), origin_y_(info.origin.position.y) {}
 
     int index(double x, double y) const;
+    int offset(int cell, int dx, int dy) const;
     std::pair<double, double> center(int cell) const;
     std::array<int, 4> neighbors(int cell) const;
 
@@ -85,6 +87,16 @@ std::pair<double, double> Raster::center(int cell) const
 {
     return {origin_x_ + (cell % width_ + 0.5) * resolution_,
             origin_y_ + (cell / width_ + 0.5) * resolution_};
+}
+
+
+// Apply a grid offset without wrapping into the next row:
+int Raster::offset(int cell, int dx, int dy) const
+{
+    const int column = cell % width_ + dx;
+    const int row = cell / width_ + dy;
+    if(column < 0 || column >= width_ || row < 0 || row >= height_) return -1;
+    return row * width_ + column;
 }
 
 
@@ -144,7 +156,10 @@ class MapFusion : public rclcpp::Node
     void project_source(const Source & source, const nav_msgs::msg::MapMetaData & info,
         std::vector<int8_t> & cells) const;
     std::vector<uint8_t> scout_corridor(const nav_msgs::msg::OccupancyGrid & scout) const;
+    std::vector<uint8_t> scout_wall_guard(const nav_msgs::msg::OccupancyGrid & scout,
+        const std::vector<uint8_t> & corridor) const;
     void merge_rooms(const Source & source, const std::vector<uint8_t> & corridor,
+        const std::vector<uint8_t> & wall_guard,
         nav_msgs::msg::OccupancyGrid & result) const;
     void publish_status(bool usable);
 
@@ -152,6 +167,7 @@ class MapFusion : public rclcpp::Node
     std::vector<rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr> subscriptions_;
     double resolution_ = 0.05;
     double map_timeout_ = 3.0;
+    double corridor_wall_guard_ = 0.0;
     std::size_t max_cells_ = 2000000;
     bool room_only_fusion_ = false;
     bool dirty_ = true;
@@ -174,11 +190,16 @@ MapFusion::MapFusion() : Node("map_fusion"), buffer_(get_clock()), listener_(buf
     }
     resolution_ = declare_parameter("resolution", 0.05);
     map_timeout_ = declare_parameter("map_timeout", 3.0);
+    corridor_wall_guard_ = declare_parameter("corridor_wall_guard", 0.0);
     room_only_fusion_ = declare_parameter("room_only_fusion", false);
     const int max_cells = declare_parameter("max_cells", 2000000);
     if(!std::isfinite(resolution_) || resolution_ < 0.02 || resolution_ > 0.2 ||
         !std::isfinite(map_timeout_) || map_timeout_ <= 0.0 || max_cells < 100) {
         throw std::invalid_argument("Invalid fusion resolution, timeout or grid size limit");
+    }
+    if(!std::isfinite(corridor_wall_guard_) || corridor_wall_guard_ < 0.0 ||
+        corridor_wall_guard_ > 1.0) {
+        throw std::invalid_argument("corridor_wall_guard must be between 0 and 1 metre");
     }
     max_cells_ = static_cast<std::size_t>(max_cells);
     sources_.resize(names.size());
@@ -302,8 +323,9 @@ void MapFusion::compose_map()
         project_source(sources_.front(), result.info, result.data);
         const auto corridor = scout_corridor(result);
         if(!corridor.empty()) {
+            const auto wall_guard = scout_wall_guard(result, corridor);
             for(std::size_t index = 1; index < sources_.size(); ++index) {
-                merge_rooms(sources_[index], corridor, result);
+                merge_rooms(sources_[index], corridor, wall_guard, result);
             }
         }
     }
@@ -502,9 +524,43 @@ std::vector<uint8_t> MapFusion::scout_corridor(
 }
 
 
+// Reserve a band around Scout walls that directly border the mapped corridor:
+std::vector<uint8_t> MapFusion::scout_wall_guard(
+    const nav_msgs::msg::OccupancyGrid & scout, const std::vector<uint8_t> & corridor
+) const
+{
+    std::vector<uint8_t> guard(scout.data.size(), false);
+    if(corridor_wall_guard_ == 0.0) return guard;
+
+    std::vector<std::pair<int, int>> offsets;
+    const int radius = static_cast<int>(std::ceil(corridor_wall_guard_ / resolution_));
+    for(int dy = -radius; dy <= radius; ++dy) {
+        for(int dx = -radius; dx <= radius; ++dx) {
+            if(std::hypot(dx, dy) * resolution_ <= corridor_wall_guard_) {
+                offsets.emplace_back(dx, dy);
+            }
+        }
+    }
+    const Raster raster(scout.info);
+    for(std::size_t cell = 0; cell < scout.data.size(); ++cell) {
+        if(scout.data[cell] < MIN_WALL_OCCUPANCY) continue;
+        const auto neighbors = raster.neighbors(cell);
+        const bool borders_corridor = std::any_of(neighbors.begin(), neighbors.end(),
+            [&corridor](int neighbor) { return neighbor >= 0 && corridor[neighbor]; });
+        if(!borders_corridor) continue;
+        for(const auto & [dx, dy] : offsets) {
+            const int nearby = raster.offset(cell, dx, dy);
+            if(nearby >= 0) guard[nearby] = true;
+        }
+    }
+    return guard;
+}
+
+
 // Merge measured room floor and the surfaces bordering it, without crossing the corridor:
 void MapFusion::merge_rooms(
     const Source & source, const std::vector<uint8_t> & corridor,
+    const std::vector<uint8_t> & wall_guard,
     nav_msgs::msg::OccupancyGrid & result
 ) const
 {
@@ -527,7 +583,12 @@ void MapFusion::merge_rooms(
             // from the Explorer could otherwise close the Scout's opening.
             const bool in_opening = depth <= DOOR_SEAL_MARGIN + cell_margin &&
                 std::abs(door.lateral(x, y)) <= door.half_width;
-            if(!(in_opening && is_free(result.data[cell]))) {
+
+            // A shifted copy can land beyond the last Scout wall cell, on
+            // unknown floor. Reserve that wall's neighborhood for the Scout
+            // while keeping observed free room cells eligible for fusion.
+            const bool duplicate_wall_band = wall_guard[cell] && !is_free(observed[cell]);
+            if(!duplicate_wall_band && !(in_opening && is_free(result.data[cell]))) {
                 result.data[cell] = std::max(result.data[cell], observed[cell]);
             }
             if(is_free(observed[cell])) floor.push_back(cell);

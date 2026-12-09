@@ -10,5 +10,7 @@ map_fusion:
     use_sim_time: true
     robots: [scout, explorer_1, explorer_2]
     resolution: 0.05
+    # Metres around Scout corridor walls where Explorer scans cannot add a second surface.
+    corridor_wall_guard: 0.50
     map_timeout: 3.0
     max_cells: 2000000
